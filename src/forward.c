@@ -1,0 +1,1328 @@
+#include "q4e_ctx.h"
+
+#include "q4e_kernels.h"
+#include "q4e_pool.h"
+#include "q4e_quant.h"
+
+#include <arm_neon.h>
+#include <math.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define MAX_HC      8
+#define MAX_PLE     32
+#define MAX_USED    16
+#define MAX_COLS    8192
+#define MAX_BATCH   32   // tokens per chunk
+#define BIG         16384
+#define SMALL       256
+
+// a weight matrix: rows of cols values
+typedef struct {
+    uint32_t     type;
+    const void * data;
+    int          rows;
+    int          cols;
+} wt;
+
+typedef struct {
+    bool recr; // Gated DeltaNet layer, else attention
+    bool ple;
+
+    wt hc_attn_norm, hc_attn_down, hc_attn_up;
+    wt hc_ffn_norm, hc_ffn_down, hc_ffn_up;
+
+    wt qkv_gate, beta_alpha, conv1d, ssm_dt, ssm_a, ssm_norm, ssm_out;
+    wt attn_q, attn_k, attn_v, attn_o, attn_q_norm, attn_k_norm;
+    wt idx_k, idx_q, idx_k_norm, idx_q_norm;
+    wt gate_inp, gate_inp_shexp, sh_gate, sh_up, sh_down;
+    wt ple_key, ple_value, ple_norm_key, ple_norm_query, ple_norm_conv;
+    float * ple_conv1d; // decoded, [kernel] per channel
+
+    float * gdn_state; // [v_heads][d_state rows][d_state]
+    float * conv_hist; // [kernel - 1][channels], oldest first
+    float * ple_hist;  // [(kernel - 1) * ngram][hc * n_embd], oldest first
+    // the attention cache is kept as 16-bit floats
+    float16_t * kv_k;     // [n_ctx][n_head_kv * d_head]
+    float16_t * kv_v;
+    float16_t * idx_raw;  // [n_ctx][idx_dim] indexer key of every token
+    float16_t * idx_pool; // [n_ctx / kpool][idx_dim] one key per complete block of kpool tokens
+} layer_t;
+
+// scratch of one thread for the experts of a chunk
+typedef struct {
+    float * gate; // [MAX_BATCH][n_ff]
+    float * up;
+    q4e_xq  xq[MAX_BATCH]; // the inputs of the down projections
+} expert_scratch;
+
+struct q4e_ctx {
+    q4e_model *    m;
+    q4e_pool *     pool;
+    q4e_ctx_params params;
+    q4e_tap_fn     tap;
+    void *         tap_ud;
+    uint64_t       bytes;
+
+    int   n_layer; // without the MTP block
+    int   n_embd, hc, hc_dim;
+    int   n_head, n_head_kv, d_head, n_rot;
+    int   d_state, k_heads, v_heads, conv_k, conv_ch;
+    int   n_expert, n_used, n_ff;
+    int   idx_heads, idx_dim, idx_top_k, kpool;
+    int   n_vocab;
+    float eps, freq_base;
+
+    int      ple_n_heads, ple_dim, ple_ngram, ple_per_gram, ple_conv_k;
+    int64_t  ple_eos;
+    uint64_t ple_mult[8];
+    uint64_t ple_off[MAX_PLE], ple_vocab[MAX_PLE];
+
+    layer_t * layers;
+    wt        head_norm, head_down, head_up, output;
+
+    int       n_past;
+    int32_t * tokens;
+
+    // the chunk in work: T tokens from position pos0
+    int pos0;
+    int T;
+
+    // scratch, one row per token of the chunk
+    float *   res;        // [hc_dim] the residual streams
+    float *   xn;         // [hc_dim]
+    float *   gate;       // [hc_dim]
+    float *   mixed;      // [n_embd] input of a block
+    float *   blk;        // [n_embd] output of a block
+    float *   big;        // [BIG]
+    float *   big2;       // [BIG]
+    float *   small;      // [SMALL]
+    float *   exy;        // [n_used][n_embd] outputs of the experts of the token
+    int32_t * sel;        // [n_ctx] the tokens the attention reads, when not all
+    int       n_sel[MAX_BATCH];
+    q4e_xq    xq[MAX_BATCH];
+
+    float *          scores;     // [n_threads][n_ctx]
+    float *          pool_score; // [n_ctx / kpool], twice
+    float *          logits;
+    expert_scratch * ex;         // [n_threads]
+    int              n_threads;
+};
+
+q4e_ctx_params q4e_ctx_params_default(void) {
+    return (q4e_ctx_params) { .n_ctx = 4096, .n_threads = 6, .exact = false, .fine = true };
+}
+
+//
+// small vector ops
+//
+
+static inline float dotf(const float * a, const float * b, int n) {
+    float32x4_t s0 = vdupq_n_f32(0), s1 = s0;
+    int         i  = 0;
+    for (; i + 8 <= n; i += 8) {
+        s0 = vfmaq_f32(s0, vld1q_f32(a + i), vld1q_f32(b + i));
+        s1 = vfmaq_f32(s1, vld1q_f32(a + i + 4), vld1q_f32(b + i + 4));
+    }
+    float s = vaddvq_f32(vaddq_f32(s0, s1));
+    for (; i < n; i++) {
+        s += a[i] * b[i];
+    }
+    return s;
+}
+
+static inline void axpy(float * y, float a, const float * x, int n) {
+    int i = 0;
+    for (; i + 4 <= n; i += 4) {
+        vst1q_f32(y + i, vfmaq_n_f32(vld1q_f32(y + i), vld1q_f32(x + i), a));
+    }
+    for (; i < n; i++) {
+        y[i] += a * x[i];
+    }
+}
+
+// the same with one side in 16-bit floats; n is a multiple of 8
+static inline float dotf_h(const float * a, const float16_t * b, int n) {
+    float32x4_t s0 = vdupq_n_f32(0), s1 = s0;
+    for (int i = 0; i < n; i += 8) {
+        const float16x8_t h = vld1q_f16(b + i);
+        s0 = vfmaq_f32(s0, vld1q_f32(a + i), vcvt_f32_f16(vget_low_f16(h)));
+        s1 = vfmaq_f32(s1, vld1q_f32(a + i + 4), vcvt_f32_f16(vget_high_f16(h)));
+    }
+    return vaddvq_f32(vaddq_f32(s0, s1));
+}
+
+static inline void axpy_h(float * y, float a, const float16_t * x, int n) {
+    for (int i = 0; i < n; i += 8) {
+        const float16x8_t h = vld1q_f16(x + i);
+        vst1q_f32(y + i, vfmaq_n_f32(vld1q_f32(y + i), vcvt_f32_f16(vget_low_f16(h)), a));
+        vst1q_f32(y + i + 4, vfmaq_n_f32(vld1q_f32(y + i + 4), vcvt_f32_f16(vget_high_f16(h)), a));
+    }
+}
+
+static inline void to_half(float16_t * dst, const float * src, int n) {
+    for (int i = 0; i < n; i += 4) {
+        vst1_f16(dst + i, vcvt_f16_f32(vld1q_f32(src + i)));
+    }
+}
+
+static inline float sigmoidf(float x) {
+    return 1.0f / (1.0f + expf(-x));
+}
+
+static inline float siluf(float x) {
+    return x / (1.0f + expf(-x));
+}
+
+static inline float softplusf(float x) {
+    return x > 20.0f ? x : log1pf(expf(x));
+}
+
+// y = x / sqrt(mean(x^2) + eps) * w
+static void rms_norm(const float * x, const float * w, float * y, int n, float eps) {
+    double sum = 0;
+    for (int i = 0; i < n; i++) {
+        sum += (double) (x[i] * x[i]);
+    }
+    const float scale = 1.0f / sqrtf((float) (sum / n) + eps);
+    for (int i = 0; i < n; i++) {
+        y[i] = x[i] * scale * (w ? w[i] : 1.0f);
+    }
+}
+
+// x / sqrt(sum(x^2) + eps)
+static void l2_norm(float * x, int n, float eps) {
+    double sum = 0;
+    for (int i = 0; i < n; i++) {
+        sum += (double) (x[i] * x[i]);
+    }
+    const float scale = 1.0f / sqrtf((float) (sum / n) + eps / (float) n) / sqrtf((float) n);
+    for (int i = 0; i < n; i++) {
+        x[i] *= scale;
+    }
+}
+
+// rotates pair (x[k], x[k + n_rot/2]) by pos * freq_base^(-2k/n_rot)
+static void rope(float * x, int pos, int n_rot, float freq_base) {
+    const int   half        = n_rot / 2;
+    const float theta_scale = powf(freq_base, -2.0f / (float) n_rot);
+    float       theta       = (float) pos;
+    for (int k = 0; k < half; k++, theta *= theta_scale) {
+        const float c = cosf(theta), s = sinf(theta);
+        const float x0 = x[k], x1 = x[k + half];
+        x[k]        = x0 * c - x1 * s;
+        x[k + half] = x0 * s + x1 * c;
+    }
+}
+
+static inline void tap(q4e_ctx * c, const char * name, int layer, const float * data, int n) {
+    // taps show the first token of a chunk, so they are for chunks of one token
+    if (c->tap && c->T == 1) {
+        c->tap(c->tap_ud, name, layer, data, n);
+    }
+}
+
+//
+// matrix times vectors
+//
+
+typedef struct {
+    const wt *    w;
+    const float * x;
+    float *       y;
+} exact_ctx;
+
+static void exact_rows(uint32_t type, const void * data, int cols, int row0, int row1, const float * x, float * y) {
+    float          wf[MAX_COLS];
+    const uint64_t row_bytes = q4e_type_bytes(type, (uint64_t) cols);
+    for (int r = row0; r < row1; r++) {
+        q4e_dequant(type, (const uint8_t *) data + (uint64_t) r * row_bytes, wf, (uint64_t) cols);
+        double s = 0;
+        for (int i = 0; i < cols; i++) {
+            s += (double) wf[i] * x[i];
+        }
+        y[r] = (float) s;
+    }
+}
+
+static void exact_task(void * vctx, int begin, int end, int thread) {
+    (void) thread;
+    exact_ctx * e = vctx;
+    exact_rows(e->w->type, e->w->data, e->w->cols, begin, end, e->x, e->y);
+}
+
+// y[t] = w x[t] for the T tokens of the chunk, on all threads; x and y are rows of sx and sy floats
+static void mvb(q4e_ctx * c, const wt * w, const float * x, size_t sx, float * y, size_t sy, int T) {
+    const float *  px[MAX_BATCH];
+    const q4e_xq * pq[MAX_BATCH];
+    float *        py[MAX_BATCH];
+    for (int t = 0; t < T; t++) {
+        px[t] = x + (size_t) t * sx;
+        py[t] = y + (size_t) t * sy;
+        pq[t] = &c->xq[t];
+    }
+    if (c->params.exact) {
+        for (int t = 0; t < T; t++) {
+            exact_ctx e = { w, px[t], py[t] };
+            q4e_pool_run(c->pool, w->rows, 8, exact_task, &e);
+        }
+    } else if (q4e_type_is_float(w->type)) {
+        if (T == 1) {
+            q4e_matvec_mt(c->pool, w->type, w->data, w->cols, w->rows, px[0], NULL, py[0]);
+        } else {
+            q4e_matmul_mt(c->pool, w->type, w->data, w->cols, w->rows, T, px, NULL, py);
+        }
+    } else {
+        for (int t = 0; t < T; t++) {
+            q4e_xq_set(&c->xq[t], px[t], w->cols);
+        }
+        if (T == 1) {
+            q4e_matvec_mt(c->pool, w->type, w->data, w->cols, w->rows, NULL, pq[0], py[0]);
+        } else {
+            q4e_matmul_mt(c->pool, w->type, w->data, w->cols, w->rows, T, NULL, pq, py);
+        }
+    }
+}
+
+//
+// hyper-connections: hc residual streams in place of layer norms
+//
+
+// mixes the streams of every token into one input in c->mixed; inject [T][MAX_HC] are the scatter weights of the block output, or NULL
+static void hc_mix(q4e_ctx * c, const wt * w_norm, const wt * w_down, const wt * w_up, int T, float * inject, int il) {
+    const int     ne = c->n_embd, hc = c->hc, hd = c->hc_dim;
+    const float * gamma = w_norm->data;
+    for (int t = 0; t < T; t++) {
+        for (int s = 0; s < hc; s++) {
+            rms_norm(c->res + (size_t) t * hd + s * ne, gamma + s * ne, c->xn + (size_t) t * hd + s * ne, ne, c->eps);
+        }
+    }
+    tap(c, "hc_norm", il, c->xn, hd);
+
+    // the low-rank rows, then one inject row per stream
+    const int n_lo = inject ? w_down->rows - hc : w_down->rows;
+    mvb(c, w_down, c->xn, (size_t) hd, c->big, BIG, T);
+    for (int t = 0; t < T; t++) {
+        float * lo = c->big + (size_t) t * BIG;
+        for (int i = 0; i < w_down->rows; i++) {
+            lo[i] *= 1.0f / (float) hc;
+        }
+        if (inject) {
+            memcpy(inject + t * MAX_HC, lo + n_lo, sizeof(float) * (size_t) hc);
+        }
+        for (int i = 0; i < n_lo; i++) {
+            lo[i] = siluf(lo[i]);
+        }
+    }
+    if (inject) {
+        tap(c, "hc_inject", il, inject, hc);
+    }
+    mvb(c, w_up, c->big, BIG, c->gate, (size_t) hd, T);
+    tap(c, "hc_gate", il, c->gate, hd);
+
+    for (int t = 0; t < T; t++) {
+        const float * xn = c->xn + (size_t) t * hd, * gate = c->gate + (size_t) t * hd;
+        float *       mixed = c->mixed + (size_t) t * ne;
+        for (int i = 0; i < ne; i++) {
+            float sum = 0;
+            for (int s = 0; s < hc; s++) {
+                sum += xn[s * ne + i] * sigmoidf(gate[s * ne + i]);
+            }
+            mixed[i] = sum / (float) hc;
+        }
+    }
+    tap(c, "hc_mixed", il, c->mixed, ne);
+}
+
+// every stream adds the block output in c->blk, scaled by its own weight
+static void hc_combine(q4e_ctx * c, int T, const float * inject, int il) {
+    for (int t = 0; t < T; t++) {
+        for (int s = 0; s < c->hc; s++) {
+            axpy(c->res + (size_t) t * c->hc_dim + s * c->n_embd, 2.0f * sigmoidf(inject[t * MAX_HC + s]), c->blk + (size_t) t * c->n_embd, c->n_embd);
+        }
+    }
+    tap(c, "hc_combine", il, c->res, c->hc_dim);
+}
+
+//
+// Gated DeltaNet
+//
+
+typedef struct {
+    q4e_ctx * c;
+    layer_t * l;
+    int       T;
+} gdn_ctx;
+
+// one head over the tokens of the chunk, in order: q, k, v are in c->big2, beta and the gate in c->small, the output goes to c->gate
+static void gdn_task(void * vctx, int begin, int end, int thread) {
+    (void) thread;
+    gdn_ctx *   g  = vctx;
+    q4e_ctx *   c  = g->c;
+    const int   ds = c->d_state, n_k = c->k_heads * ds;
+    const float scale = 1.0f / sqrtf((float) ds);
+    float       delta[512];
+    for (int h = begin; h < end; h++) {
+        float * M = g->l->gdn_state + (size_t) h * (size_t) ds * (size_t) ds;
+        for (int t = 0; t < g->T; t++) {
+            const float * conv = c->big2 + (size_t) t * BIG;
+            const float * qd   = conv + (h % c->k_heads) * ds;
+            const float * kd   = conv + n_k + (h % c->k_heads) * ds;
+            const float * vd   = conv + 2 * n_k + h * ds;
+            const float * bg   = c->small + (size_t) t * SMALL;
+            const float   beta = bg[h], decay = expf(bg[128 + h]);
+            float *       out  = c->gate + (size_t) t * c->hc_dim + h * ds;
+            for (int j = 0; j < ds; j++) {
+                float * row = M + j * ds;
+                for (int i = 0; i < ds; i++) {
+                    row[i] *= decay;
+                }
+                delta[j] = (vd[j] - dotf(row, kd, ds)) * beta;
+            }
+            for (int j = 0; j < ds; j++) {
+                float * row = M + j * ds;
+                axpy(row, delta[j], kd, ds);
+                out[j] = dotf(row, qd, ds) * scale;
+            }
+        }
+    }
+}
+
+// input c->mixed, output c->blk
+static void layer_gdn(q4e_ctx * c, layer_t * l, int T, int il) {
+    const int ds = c->d_state, ch = c->conv_ch, n_v = c->v_heads * ds, n_k = c->k_heads * ds, ne = c->n_embd;
+
+    // qkv and z in c->big, beta and alpha in c->blk for a moment
+    mvb(c, &l->qkv_gate, c->mixed, (size_t) ne, c->big, BIG, T);
+    mvb(c, &l->beta_alpha, c->mixed, (size_t) ne, c->blk, (size_t) ne, T);
+    tap(c, "linear_attn_qkv_mixed", il, c->big, ch);
+    tap(c, "z", il, c->big + ch, n_v);
+
+    const float * dt = l->ssm_dt.data;
+    const float * a  = l->ssm_a.data;
+    const float * cw = l->conv1d.data;
+    const int     nh = c->conv_k - 1;
+    for (int t = 0; t < T; t++) {
+        const float * ba = c->blk + (size_t) t * ne;
+        float *       bg = c->small + (size_t) t * SMALL;
+        for (int h = 0; h < c->v_heads; h++) {
+            bg[h]       = sigmoidf(ba[h]);
+            bg[128 + h] = softplusf(ba[c->v_heads + h] + dt[h]) * a[h];
+        }
+
+        // causal conv over the last conv_k inputs of each channel, then the history moves on by one
+        const float * qkvz = c->big + (size_t) t * BIG;
+        float *       conv = c->big2 + (size_t) t * BIG;
+        for (int i = 0; i < ch; i++) {
+            float sum = 0;
+            for (int k = 0; k < nh; k++) {
+                sum += l->conv_hist[k * ch + i] * cw[i * c->conv_k + k];
+            }
+            conv[i] = siluf(sum + qkvz[i] * cw[i * c->conv_k + nh]);
+        }
+        memmove(l->conv_hist, l->conv_hist + ch, sizeof(float) * (size_t) ch * (size_t) (nh - 1));
+        memcpy(l->conv_hist + (size_t) (nh - 1) * (size_t) ch, qkvz, sizeof(float) * (size_t) ch);
+        if (t == 0) {
+            tap(c, "conv_output_silu", il, conv, ch);
+        }
+        for (int h = 0; h < c->k_heads; h++) {
+            l2_norm(conv + h * ds, ds, c->eps);
+            l2_norm(conv + n_k + h * ds, ds, c->eps);
+        }
+    }
+    tap(c, "beta_sigmoid", il, c->small, c->v_heads);
+    tap(c, "gate", il, c->small + 128, c->v_heads);
+    tap(c, "q_conv_predelta", il, c->big2, n_k);
+    tap(c, "k_conv_predelta", il, c->big2 + n_k, n_k);
+
+    gdn_ctx g = { c, l, T };
+    q4e_pool_run(c->pool, c->v_heads, 2, gdn_task, &g);
+    tap(c, "attn_output", il, c->gate, n_v);
+
+    const float * nw = l->ssm_norm.data;
+    for (int t = 0; t < T; t++) {
+        float *       attn = c->gate + (size_t) t * c->hc_dim;
+        const float * z    = c->big + (size_t) t * BIG + ch;
+        for (int h = 0; h < c->v_heads; h++) {
+            rms_norm(attn + h * ds, nw, attn + h * ds, ds, c->eps);
+            for (int j = 0; j < ds; j++) {
+                attn[h * ds + j] *= sigmoidf(z[h * ds + j]);
+            }
+        }
+    }
+    tap(c, "final_output", il, c->gate, n_v);
+
+    mvb(c, &l->ssm_out, c->gate, (size_t) c->hc_dim, c->blk, (size_t) ne, T);
+    tap(c, "linear_attn_out", il, c->blk, ne);
+}
+
+//
+// attention
+//
+
+typedef struct {
+    q4e_ctx * c;
+    layer_t * l;
+} attn_ctx;
+
+// one (token, head) pair: the query is in c->big, the output goes to c->big2
+static void attn_task(void * vctx, int begin, int end, int thread) {
+    attn_ctx *  a   = vctx;
+    q4e_ctx *   c   = a->c;
+    const int   dh  = c->d_head, kvw = c->n_head_kv * dh;
+    const float kq_scale = 1.0f / sqrtf((float) dh);
+    float *     sc  = c->scores + (size_t) thread * (size_t) c->params.n_ctx;
+    for (int i = begin; i < end; i++) {
+        const int       t    = i / c->n_head, h = i % c->n_head;
+        const int       hk   = h / (c->n_head / c->n_head_kv);
+        const int       n_kv = c->n_sel[t] > 0 ? c->n_sel[t] : c->pos0 + t + 1;
+        const int32_t * sel  = c->n_sel[t] > 0 ? c->sel + (size_t) t * (size_t) c->params.n_ctx : NULL;
+        const float *   qh   = c->big + (size_t) t * BIG + h * 2 * dh;
+        float           mx   = -INFINITY;
+        for (int j = 0; j < n_kv; j++) {
+            const int p = sel ? sel[j] : j;
+            sc[j] = dotf_h(qh, a->l->kv_k + (size_t) p * (size_t) kvw + hk * dh, dh) * kq_scale;
+            mx    = sc[j] > mx ? sc[j] : mx;
+        }
+        float sum = 0;
+        for (int j = 0; j < n_kv; j++) {
+            sc[j] = expf(sc[j] - mx);
+            sum  += sc[j];
+        }
+        float * o = c->big2 + (size_t) t * BIG + h * dh;
+        memset(o, 0, sizeof(float) * (size_t) dh);
+        for (int j = 0; j < n_kv; j++) {
+            const int p = sel ? sel[j] : j;
+            axpy_h(o, sc[j] / sum, a->l->kv_v + (size_t) p * (size_t) kvw + hk * dh, dh);
+        }
+    }
+}
+
+static int cmp_float_desc(const void * a, const void * b) {
+    const float x = *(const float *) a, y = *(const float *) b;
+    return x > y ? -1 : x < y ? 1 : 0;
+}
+
+// sparse attention: the tokens are grouped in blocks of kpool, each block has one pooled key
+// a token reads the best idx_top_k / kpool complete blocks, plus the tokens of its own unfinished block
+// sets c->n_sel[t] and the rows of c->sel; n_sel is 0 for a token that reads all tokens before it
+static void qsa_select(q4e_ctx * c, layer_t * l, int T, int il) {
+    const int dim = c->idx_dim, kp = c->kpool, n_top = c->idx_top_k / kp, ne = c->n_embd;
+
+    // c->gate is free between the mix and the block
+    mvb(c, &l->idx_k, c->mixed, (size_t) ne, c->gate, (size_t) c->hc_dim, T);
+    tap(c, "indexer_k_raw", il, c->gate, dim);
+    for (int t = 0; t < T; t++) {
+        to_half(l->idx_raw + (size_t) (c->pos0 + t) * (size_t) dim, c->gate + (size_t) t * c->hc_dim, dim);
+    }
+
+    bool need_q = c->tap && T == 1;
+    for (int t = 0; t < T; t++) {
+        const int pos = c->pos0 + t;
+        // this token completes a block: its key is the mean of the raw keys, normed, rotated to its first token
+        if ((pos + 1) % kp == 0) {
+            const int b = pos / kp;
+            float     pool[512];
+            memset(pool, 0, sizeof(float) * (size_t) dim);
+            for (int k = 0; k < kp; k++) {
+                axpy_h(pool, 1.0f / (float) kp, l->idx_raw + (size_t) (b * kp + k) * (size_t) dim, dim);
+            }
+            rms_norm(pool, l->idx_k_norm.data, pool, dim, c->eps);
+            rope(pool, b * kp, c->n_rot, c->freq_base);
+            to_half(l->idx_pool + (size_t) b * (size_t) dim, pool, dim);
+        }
+        c->n_sel[t] = 0;
+        need_q      = need_q || (pos + 1) / kp > n_top;
+    }
+    if (!need_q) {
+        return;
+    }
+
+    mvb(c, &l->idx_q, c->mixed, (size_t) ne, c->big, BIG, T);
+    for (int t = 0; t < T; t++) {
+        const int pos = c->pos0 + t, n_blocks = (pos + 1) / kp, n_tail = (pos + 1) % kp;
+        float *   q   = c->big + (size_t) t * BIG;
+        for (int h = 0; h < c->idx_heads; h++) {
+            rms_norm(q + h * dim, l->idx_q_norm.data, q + h * dim, dim, c->eps);
+            rope(q + h * dim, pos, c->n_rot, c->freq_base);
+        }
+        if (t == 0) {
+            tap(c, "indexer_q", il, q, c->idx_heads * dim);
+        }
+        if (n_blocks <= n_top) {
+            continue;
+        }
+        // the score of a block: the rectified dot products of all heads
+        float * score = c->pool_score;
+        for (int b = 0; b < n_blocks; b++) {
+            float sum = 0;
+            for (int h = 0; h < c->idx_heads; h++) {
+                const float d = dotf_h(q + h * dim, l->idx_pool + (size_t) b * (size_t) dim, dim);
+                sum += d > 0 ? d : 0;
+            }
+            score[b] = sum / sqrtf((float) dim);
+        }
+        float * sorted = score + c->params.n_ctx / kp + 1;
+        memcpy(sorted, score, sizeof(float) * (size_t) n_blocks);
+        qsort(sorted, (size_t) n_blocks, sizeof(float), cmp_float_desc);
+        const float cut = sorted[n_top - 1];
+        int32_t *   sel = c->sel + (size_t) t * (size_t) c->params.n_ctx;
+        int         n = 0, n_picked = 0;
+        // blocks above the cut, then blocks at the cut until n_top are picked
+        for (int pass = 0; pass < 2; pass++) {
+            for (int b = 0; b < n_blocks && n_picked < n_top; b++) {
+                if (pass == 0 ? score[b] > cut : score[b] == cut) {
+                    for (int k = 0; k < kp; k++) {
+                        sel[n++] = b * kp + k;
+                    }
+                    n_picked++;
+                }
+            }
+        }
+        for (int k = 0; k < n_tail; k++) {
+            sel[n++] = pos - k;
+        }
+        c->n_sel[t] = n;
+    }
+}
+
+// input c->mixed, output c->blk
+static void layer_attn(q4e_ctx * c, layer_t * l, int T, int il) {
+    const int dh = c->d_head, kvw = c->n_head_kv * dh, ne = c->n_embd;
+
+    qsa_select(c, l, T, il);
+
+    // the keys and values of the chunk go straight into the cache; a token only reads up to itself
+    // computed in c->xn (free between the mix and the next one): the keys of a token, then its values
+    float * kc = c->xn, * vc = c->xn + kvw;
+    const size_t hd = (size_t) c->hc_dim;
+    mvb(c, &l->attn_q, c->mixed, (size_t) ne, c->big, BIG, T); // [n_head][query | gate]
+    mvb(c, &l->attn_k, c->mixed, (size_t) ne, kc, hd, T);
+    mvb(c, &l->attn_v, c->mixed, (size_t) ne, vc, hd, T);
+    for (int t = 0; t < T; t++) {
+        float * q = c->big + (size_t) t * BIG;
+        for (int h = 0; h < c->n_head; h++) {
+            rms_norm(q + h * 2 * dh, l->attn_q_norm.data, q + h * 2 * dh, dh, c->eps);
+            rope(q + h * 2 * dh, c->pos0 + t, c->n_rot, c->freq_base);
+        }
+        for (int h = 0; h < c->n_head_kv; h++) {
+            float * k = kc + (size_t) t * hd + h * dh;
+            rms_norm(k, l->attn_k_norm.data, k, dh, c->eps);
+            rope(k, c->pos0 + t, c->n_rot, c->freq_base);
+        }
+        to_half(l->kv_k + (size_t) (c->pos0 + t) * (size_t) kvw, kc + (size_t) t * hd, kvw);
+        to_half(l->kv_v + (size_t) (c->pos0 + t) * (size_t) kvw, vc + (size_t) t * hd, kvw);
+    }
+    tap(c, "Vcur", il, vc, kvw);
+
+    attn_ctx a = { c, l };
+    q4e_pool_run(c->pool, T * c->n_head, 1, attn_task, &a);
+    tap(c, "attn_pregate", il, c->big2, c->n_head * dh);
+
+    for (int t = 0; t < T; t++) {
+        const float * q = c->big + (size_t) t * BIG;
+        float *       o = c->big2 + (size_t) t * BIG;
+        for (int h = 0; h < c->n_head; h++) {
+            for (int i = 0; i < dh; i++) {
+                o[h * dh + i] *= sigmoidf(q[h * 2 * dh + dh + i]);
+            }
+        }
+    }
+    tap(c, "attn_gated", il, c->big2, c->n_head * dh);
+
+    mvb(c, &l->attn_o, c->big2, BIG, c->blk, (size_t) ne, T);
+    tap(c, "attn_output", il, c->blk, ne);
+}
+
+//
+// mixture-of-experts feed-forward
+//
+
+#define MAX_PAIRS (MAX_BATCH * MAX_USED)
+
+typedef struct {
+    q4e_ctx *               c;
+    const q4e_cache_layer * info;
+    const uint8_t **        slots;
+    const int *             start;  // the pairs of expert u are start[u] .. start[u + 1]
+    const int16_t *         pair_t; // token of a pair
+    const int16_t *         pair_k; // its place among the experts of the token
+} moe_ctx;
+
+static void swiglu(float * gate, const float * up, int n) {
+    for (int i = 0; i < n; i++) {
+        gate[i] = siluf(gate[i]) * up[i];
+    }
+}
+
+// one expert over the tokens that picked it; the outputs go to c->exy
+static void moe_task(void * vctx, int begin, int end, int thread) {
+    moe_ctx *               m  = vctx;
+    q4e_ctx *               c  = m->c;
+    expert_scratch *        s  = &c->ex[thread];
+    const q4e_cache_layer * l  = m->info;
+    const int               ne = c->n_embd, nf = c->n_ff;
+    for (int u = begin; u < end; u++) {
+        const int       n  = m->start[u + 1] - m->start[u];
+        const uint8_t * wg = m->slots[u] + l->slot_off[0], * wu = m->slots[u] + l->slot_off[1], * wd = m->slots[u] + l->slot_off[2];
+        const float *   px[MAX_BATCH];
+        const float *   ph[MAX_BATCH];
+        const q4e_xq *  pq[MAX_BATCH];
+        const q4e_xq *  pd[MAX_BATCH];
+        float *         pg[MAX_BATCH];
+        float *         pu[MAX_BATCH];
+        float *         po[MAX_BATCH];
+        for (int j = 0; j < n; j++) {
+            const int t = m->pair_t[m->start[u] + j], k = m->pair_k[m->start[u] + j];
+            px[j] = c->mixed + (size_t) t * ne;
+            pq[j] = &c->xq[t];
+            pg[j] = s->gate + (size_t) j * nf;
+            pu[j] = s->up + (size_t) j * nf;
+            ph[j] = pg[j];
+            pd[j] = &s->xq[j];
+            po[j] = c->exy + ((size_t) t * c->n_used + k) * ne;
+        }
+        if (c->params.exact) {
+            for (int j = 0; j < n; j++) {
+                exact_rows(l->type[0], wg, ne, 0, nf, px[j], pg[j]);
+                exact_rows(l->type[1], wu, ne, 0, nf, px[j], pu[j]);
+                swiglu(pg[j], pu[j], nf);
+                exact_rows(l->type[2], wd, nf, 0, ne, pg[j], po[j]);
+            }
+            continue;
+        }
+        // the 8-bit forms of the inputs are ready in c->xq
+        if (n == 1) {
+            q4e_matvec(l->type[0], wg, ne, 0, nf, px[0], pq[0], pg[0]);
+            q4e_matvec(l->type[1], wu, ne, 0, nf, px[0], pq[0], pu[0]);
+        } else {
+            q4e_matmul(l->type[0], wg, ne, 0, nf, n, px, pq, pg);
+            q4e_matmul(l->type[1], wu, ne, 0, nf, n, px, pq, pu);
+        }
+        for (int j = 0; j < n; j++) {
+            swiglu(pg[j], pu[j], nf);
+            q4e_xq_set(&s->xq[j], pg[j], nf);
+        }
+        if (n == 1) {
+            q4e_matvec(l->type[2], wd, nf, 0, ne, ph[0], pd[0], po[0]);
+        } else {
+            q4e_matmul(l->type[2], wd, nf, 0, ne, n, ph, pd, po);
+        }
+    }
+}
+
+// input c->mixed, output c->blk
+static bool layer_ffn(q4e_ctx * c, layer_t * l, int T, int il) {
+    const int ne = c->n_embd, nx = c->n_expert, nu = c->n_used;
+
+    // router: softmax over all experts, the top ones renormalized
+    mvb(c, &l->gate_inp, c->mixed, (size_t) ne, c->big, BIG, T);
+    int32_t ids[MAX_BATCH][MAX_USED];
+    float   w[MAX_BATCH][MAX_USED];
+    int     count[256 + 1] = { 0 };
+    for (int t = 0; t < T; t++) {
+        float * probs = c->big + (size_t) t * BIG;
+        float   mx    = -INFINITY, sum = 0, wsum = 0;
+        for (int i = 0; i < nx; i++) {
+            mx = probs[i] > mx ? probs[i] : mx;
+        }
+        for (int i = 0; i < nx; i++) {
+            probs[i] = expf(probs[i] - mx);
+            sum     += probs[i];
+        }
+        for (int k = 0; k < nu; k++) {
+            int best = -1;
+            for (int i = 0; i < nx; i++) {
+                if (probs[i] >= 0 && (best < 0 || probs[i] > probs[best])) {
+                    best = i;
+                }
+            }
+            ids[t][k] = best;
+            w[t][k]   = probs[best] / sum;
+            wsum     += w[t][k];
+            probs[best] = -1;
+            count[best]++;
+        }
+        wsum = wsum < 6.103515625e-5f ? 6.103515625e-5f : wsum;
+        for (int k = 0; k < nu; k++) {
+            w[t][k] /= wsum;
+        }
+    }
+
+    // the experts of the chunk, each with the list of its (token, place) pairs
+    int32_t uid[256];
+    int     index[256], start[256 + 1], fill[256];
+    int16_t pair_t[MAX_PAIRS], pair_k[MAX_PAIRS];
+    int     n_u = 0;
+    start[0] = 0;
+    for (int e = 0; e < nx; e++) {
+        if (count[e] > 0) {
+            index[e]       = n_u;
+            uid[n_u]       = e;
+            fill[n_u]      = start[n_u];
+            start[n_u + 1] = start[n_u] + count[e];
+            n_u++;
+        }
+    }
+    for (int t = 0; t < T; t++) {
+        for (int k = 0; k < nu; k++) {
+            const int u = index[ids[t][k]];
+            pair_t[fill[u]] = (int16_t) t;
+            pair_k[fill[u]] = (int16_t) k;
+            fill[u]++;
+        }
+    }
+
+    const uint8_t * slots[256];
+    if (!q4e_cache_get(c->m->cache, il, uid, n_u, slots)) {
+        return false;
+    }
+    if (!c->params.exact) {
+        for (int t = 0; t < T; t++) {
+            q4e_xq_set(&c->xq[t], c->mixed + (size_t) t * ne, ne);
+        }
+    }
+    moe_ctx m = { c, q4e_cache_layer_info(c->m->cache, il), slots, start, pair_t, pair_k };
+    q4e_pool_run(c->pool, n_u, 1, moe_task, &m);
+
+    for (int t = 0; t < T; t++) {
+        float * out = c->blk + (size_t) t * ne;
+        memset(out, 0, sizeof(float) * (size_t) ne);
+        for (int k = 0; k < nu; k++) {
+            axpy(out, w[t][k], c->exy + ((size_t) t * nu + k) * ne, ne);
+        }
+    }
+    tap(c, "ffn_moe_out", il, c->blk, ne);
+
+    // shared expert with its own gate, one value per token
+    mvb(c, &l->sh_gate, c->mixed, (size_t) ne, c->big, BIG, T);
+    mvb(c, &l->sh_up, c->mixed, (size_t) ne, c->big2, BIG, T);
+    for (int t = 0; t < T; t++) {
+        swiglu(c->big + (size_t) t * BIG, c->big2 + (size_t) t * BIG, l->sh_gate.rows);
+    }
+    mvb(c, &l->sh_down, c->big, BIG, c->big2, BIG, T);
+    for (int t = 0; t < T; t++) {
+        float *     sh = c->big2 + (size_t) t * BIG;
+        const float sg = sigmoidf(dotf(l->gate_inp_shexp.data, c->mixed + (size_t) t * ne, ne));
+        for (int i = 0; i < ne; i++) {
+            sh[i] *= sg;
+        }
+        if (t == 0) {
+            tap(c, "ffn_shexp_gated", il, sh, ne);
+        }
+        axpy(c->blk + (size_t) t * ne, 1.0f, sh, ne);
+    }
+    tap(c, "ffn_out", il, c->blk, ne);
+    return true;
+}
+
+//
+// rows from the disk: token embeddings and Engram
+//
+
+typedef struct {
+    q4e_ctx *          c;
+    const q4e_tensor * tensor;
+    const uint64_t *   rows;
+    float *            dst;    // row i goes to dst + (i / per) * stride + (i % per) * dim
+    size_t             stride;
+    int                per;
+    atomic_bool        failed;
+} rows_ctx;
+
+static void rows_task(void * vctx, int begin, int end, int thread) {
+    (void) thread;
+    rows_ctx *   r   = vctx;
+    const size_t dim = (size_t) r->tensor->dims[0];
+    for (int i = begin; i < end; i++) {
+        if (!q4e_model_read_row(r->c->m, r->tensor, r->rows[i], r->dst + (size_t) (i / r->per) * r->stride + (size_t) (i % r->per) * dim)) {
+            atomic_store(&r->failed, true);
+        }
+    }
+}
+
+static bool read_rows(q4e_ctx * c, const q4e_tensor * tensor, const uint64_t * rows, int n, float * dst, size_t stride, int per) {
+    rows_ctx r = { c, tensor, rows, dst, stride, per, false };
+    q4e_pool_run(c->pool, n, 1, rows_task, &r);
+    return !atomic_load(&r.failed);
+}
+
+// Engram: n-gram hash embeddings read from the disk, added to the residual streams
+static bool layer_ple(q4e_ctx * c, layer_t * l, int T, int il) {
+    const int ne = c->n_embd, hc = c->hc, hd = c->hc_dim, nh_ple = c->ple_n_heads;
+
+    uint64_t rows[MAX_BATCH * MAX_PLE];
+    for (int t = 0; t < T; t++) {
+        // the token and its predecessors; EOS, or the start of the sequence, cuts the window
+        const int pos = c->pos0 + t;
+        int64_t   win[8];
+        bool      cut = false;
+        win[0] = c->tokens[pos];
+        for (int s = 1; s < c->ple_ngram; s++) {
+            const int64_t p = cut || pos - s < 0 ? -1 : c->tokens[pos - s];
+            cut    = cut || p < 0 || p == c->ple_eos;
+            win[s] = cut ? c->ple_eos : p;
+        }
+        for (int n = 2; n <= c->ple_ngram; n++) {
+            uint64_t mixed = (uint64_t) win[0] * c->ple_mult[0];
+            for (int j = 1; j < n; j++) {
+                mixed ^= (uint64_t) win[j] * c->ple_mult[j];
+            }
+            for (int g = 0; g < c->ple_per_gram; g++) {
+                const int h = (n - 2) * c->ple_per_gram + g;
+                rows[t * nh_ple + h] = mixed % c->ple_vocab[h] + c->ple_off[h];
+            }
+        }
+    }
+    if (!read_rows(c, c->m->ple, rows, T * nh_ple, c->big2, BIG, nh_ple)) {
+        return false;
+    }
+    tap(c, "ple_embd", -1, c->big2, nh_ple * c->ple_dim);
+
+    // key [hc][n_embd] in c->big, value [n_embd] in c->blk
+    mvb(c, &l->ple_key, c->big2, BIG, c->big, BIG, T);
+    mvb(c, &l->ple_value, c->big2, BIG, c->blk, (size_t) ne, T);
+
+    const float * wk = l->ple_norm_key.data, * wq = l->ple_norm_query.data, * wc = l->ple_norm_conv.data;
+    const int     K = c->ple_conv_k, dil = c->ple_ngram, nh = (K - 1) * dil;
+    for (int t = 0; t < T; t++) {
+        float *       key   = c->big + (size_t) t * BIG;
+        const float * value = c->blk + (size_t) t * ne;
+        float *       res   = c->res + (size_t) t * hd;
+        float *       gated = c->gate + (size_t) t * hd;
+        float *       norm  = c->xn + (size_t) t * hd;
+        float         gate[MAX_HC];
+        for (int s = 0; s < hc; s++) {
+            rms_norm(key + s * ne, wk + s * ne, key + s * ne, ne, c->eps);
+            rms_norm(res + s * ne, wq + s * ne, norm + s * ne, ne, c->eps);
+            // per-stream dot product, then a signed square root before the sigmoid
+            const float d   = dotf(key + s * ne, norm + s * ne, ne) / sqrtf((float) ne);
+            const float mag = sqrtf(fabsf(d) < 1e-6f ? 1e-6f : fabsf(d));
+            gate[s] = sigmoidf(d > 0 ? mag : d < 0 ? -mag : 0.0f);
+            for (int i = 0; i < ne; i++) {
+                gated[s * ne + i] = value[i] * gate[s];
+            }
+            rms_norm(gated + s * ne, wc + s * ne, norm + s * ne, ne, c->eps);
+        }
+        if (t == 0) {
+            tap(c, "ple_gate", il, gate, hc);
+            tap(c, "ple_gated_value", il, gated, hd);
+        }
+
+        // depthwise causal conv, dilated by the n-gram size: out[ch] = sum_k w[k] * x[t - (K-1-k)*dil]
+        float * conv = key;
+        for (int i = 0; i < hd; i++) {
+            float sum = l->ple_conv1d[i * K + K - 1] * norm[i];
+            for (int k = 0; k < K - 1; k++) {
+                sum += l->ple_conv1d[i * K + k] * l->ple_hist[(size_t) (k * dil) * (size_t) hd + i];
+            }
+            conv[i] = siluf(sum);
+        }
+        memmove(l->ple_hist, l->ple_hist + hd, sizeof(float) * (size_t) hd * (size_t) (nh - 1));
+        memcpy(l->ple_hist + (size_t) (nh - 1) * (size_t) hd, norm, sizeof(float) * (size_t) hd);
+        if (t == 0) {
+            tap(c, "ple_conv_out", il, conv, hd);
+        }
+        for (int i = 0; i < hd; i++) {
+            res[i] += gated[i] + conv[i];
+        }
+    }
+    return true;
+}
+
+//
+// setup
+//
+
+static bool get_w(q4e_ctx * c, wt * w, const char * fmt, int il, char * err, size_t err_size) {
+    char name[128];
+    snprintf(name, sizeof(name), fmt, il);
+    const q4e_tensor * t = q4e_model_tensor(c->m, name);
+    if (!t) {
+        snprintf(err, err_size, "missing tensor %s", name);
+        return false;
+    }
+    w->type = t->type;
+    w->data = q4e_model_data(c->m, t);
+    w->cols = (int) t->dims[0];
+    w->rows = (int) (t->dims[1] * t->dims[2] * t->dims[3]);
+    return true;
+}
+
+static bool kv_u32(q4e_ctx * c, const char * key, int * out) {
+    char     name[128];
+    uint64_t v;
+    snprintf(name, sizeof(name), "qwen4exp.%s", key);
+    if (!q4e_kv_u64(q4e_gguf_find_kv(c->m->gguf, name), &v)) {
+        return false;
+    }
+    *out = (int) v;
+    return true;
+}
+
+static float16_t * alloc_h(q4e_ctx * c, size_t n) {
+    float16_t * p = NULL;
+    if (posix_memalign((void **) &p, 64, sizeof(float16_t) * n) != 0) {
+        return NULL;
+    }
+    memset(p, 0, sizeof(float16_t) * n);
+    c->bytes += sizeof(float16_t) * n;
+    return p;
+}
+
+static float * alloc_f(q4e_ctx * c, size_t n) {
+    float * p = NULL;
+    if (posix_memalign((void **) &p, 64, sizeof(float) * n) != 0) {
+        return NULL;
+    }
+    memset(p, 0, sizeof(float) * n);
+    c->bytes += sizeof(float) * n;
+    return p;
+}
+
+q4e_ctx * q4e_ctx_create(q4e_model * m, const q4e_ctx_params * params, char * err, size_t err_size) {
+    q4e_ctx * c = calloc(1, sizeof(*c));
+    if (!c) {
+        return NULL;
+    }
+    c->m      = m;
+    c->params = *params;
+    const q4e_gguf * g = m->gguf;
+
+    int    nextn = 0, d_key = 0, n_ff_sh = 0;
+    double eps = 0, freq_base = 0;
+    bool   ok = kv_u32(c, "attention.head_count", &c->n_head) && kv_u32(c, "attention.head_count_kv", &c->n_head_kv) &&
+                kv_u32(c, "attention.key_length", &d_key) && kv_u32(c, "rope.dimension_count", &c->n_rot) &&
+                kv_u32(c, "ssm.state_size", &c->d_state) && kv_u32(c, "ssm.group_count", &c->k_heads) &&
+                kv_u32(c, "ssm.time_step_rank", &c->v_heads) && kv_u32(c, "ssm.conv_kernel", &c->conv_k) &&
+                kv_u32(c, "hyper_connection.count", &c->hc) && kv_u32(c, "expert_feed_forward_length", &c->n_ff) &&
+                kv_u32(c, "expert_shared_feed_forward_length", &n_ff_sh) && kv_u32(c, "nextn_predict_layers", &nextn) &&
+                kv_u32(c, "ple.ngram_size", &c->ple_ngram) && kv_u32(c, "ple.heads_per_ngram", &c->ple_per_gram) &&
+                kv_u32(c, "ple.conv_kernel", &c->ple_conv_k) && kv_u32(c, "embedding_length_per_layer_input", &c->ple_dim) &&
+                kv_u32(c, "attention.indexer.head_count", &c->idx_heads) && kv_u32(c, "attention.indexer.key_length", &c->idx_dim) &&
+                kv_u32(c, "attention.indexer.top_k", &c->idx_top_k) &&
+                q4e_kv_f64(q4e_gguf_find_kv(g, "qwen4exp.attention.layer_norm_rms_epsilon"), &eps) &&
+                q4e_kv_f64(q4e_gguf_find_kv(g, "qwen4exp.rope.freq_base"), &freq_base);
+    uint64_t eos = 0;
+    ok = ok && q4e_kv_u64(q4e_gguf_find_kv(g, "qwen4exp.ple.eos_token_id"), &eos);
+    if (!ok) {
+        snprintf(err, err_size, "missing model parameters");
+        goto fail;
+    }
+    c->n_layer     = (int) m->n_layer - nextn;
+    c->n_embd      = (int) m->n_embd;
+    c->hc_dim      = c->hc * c->n_embd;
+    c->d_head      = d_key;
+    c->conv_ch     = 2 * c->k_heads * c->d_state + c->v_heads * c->d_state;
+    c->n_expert    = (int) m->n_expert;
+    c->n_used      = (int) m->n_expert_used;
+    c->n_vocab     = (int) m->token_embd->dims[1];
+    c->eps         = (float) eps;
+    c->freq_base   = (float) freq_base;
+    c->ple_eos     = (int64_t) eos;
+    c->ple_n_heads = (c->ple_ngram - 1) * c->ple_per_gram;
+    if (c->hc > MAX_HC || c->n_used > MAX_USED || c->ple_n_heads > MAX_PLE || c->ple_ngram > 8 || c->hc_dim > MAX_COLS ||
+        c->d_state > 512 || c->v_heads > 128 || c->n_ff > MAX_COLS || c->ple_n_heads * c->ple_dim != c->n_embd || c->idx_dim > 512 ||
+        c->idx_dim % 8 != 0 || c->d_head % 8 != 0 || 2 * c->n_head_kv * c->d_head > c->hc_dim) {
+        snprintf(err, err_size, "model parameters out of range");
+        goto fail;
+    }
+    const q4e_kv * kv_mult = q4e_gguf_find_kv(g, "qwen4exp.ple.layer_multipliers");
+    const q4e_kv * kv_off  = q4e_gguf_find_kv(g, "qwen4exp.ple.head_offsets");
+    const q4e_kv * kv_voc  = q4e_gguf_find_kv(g, "qwen4exp.ple.head_vocab_sizes");
+    const q4e_kv * kv_recr = q4e_gguf_find_kv(g, "qwen4exp.attention.recurrent_layers");
+    const q4e_kv * kv_ple  = q4e_gguf_find_kv(g, "qwen4exp.ple.layers");
+    for (int i = 0; i < c->ple_ngram; i++) {
+        ok = ok && q4e_kv_arr_u64(kv_mult, (uint64_t) i, &c->ple_mult[i]);
+    }
+    for (int i = 0; i < c->ple_n_heads; i++) {
+        ok = ok && q4e_kv_arr_u64(kv_off, (uint64_t) i, &c->ple_off[i]) && q4e_kv_arr_u64(kv_voc, (uint64_t) i, &c->ple_vocab[i]) && c->ple_vocab[i] > 0;
+    }
+    if (!ok) {
+        snprintf(err, err_size, "missing Engram parameters");
+        goto fail;
+    }
+
+    c->pool   = q4e_pool_create(params->n_threads);
+    c->layers = calloc((size_t) c->n_layer, sizeof(layer_t));
+    c->tokens = malloc(sizeof(int32_t) * (size_t) params->n_ctx);
+    if (!c->pool || !c->layers || !c->tokens) {
+        goto fail;
+    }
+
+    const size_t kv_row = (size_t) c->n_head_kv * (size_t) c->d_head;
+    for (int il = 0; il < c->n_layer; il++) {
+        layer_t * l = &c->layers[il];
+        uint64_t  v = 0;
+        if (!q4e_kv_arr_u64(kv_recr, (uint64_t) il, &v)) {
+            snprintf(err, err_size, "missing layer types");
+            goto fail;
+        }
+        l->recr = v != 0;
+        for (uint64_t i = 0; kv_ple && i < kv_ple->arr_count; i++) {
+            l->ple = l->ple || (q4e_kv_arr_u64(kv_ple, i, &v) && (int) v == il);
+        }
+        ok = get_w(c, &l->hc_attn_norm, "blk.%d.hc_attn_norm.weight", il, err, err_size) &&
+             get_w(c, &l->hc_attn_down, "blk.%d.hc_attn_down_inject.weight", il, err, err_size) &&
+             get_w(c, &l->hc_attn_up, "blk.%d.hc_attn_up.weight", il, err, err_size) &&
+             get_w(c, &l->hc_ffn_norm, "blk.%d.hc_ffn_norm.weight", il, err, err_size) &&
+             get_w(c, &l->hc_ffn_down, "blk.%d.hc_ffn_down_inject.weight", il, err, err_size) &&
+             get_w(c, &l->hc_ffn_up, "blk.%d.hc_ffn_up.weight", il, err, err_size) &&
+             get_w(c, &l->gate_inp, "blk.%d.ffn_gate_inp.weight", il, err, err_size) &&
+             get_w(c, &l->gate_inp_shexp, "blk.%d.ffn_gate_inp_shexp.weight", il, err, err_size) &&
+             get_w(c, &l->sh_gate, "blk.%d.ffn_gate_shexp.weight", il, err, err_size) &&
+             get_w(c, &l->sh_up, "blk.%d.ffn_up_shexp.weight", il, err, err_size) &&
+             get_w(c, &l->sh_down, "blk.%d.ffn_down_shexp.weight", il, err, err_size);
+        if (ok && l->recr) {
+            ok = get_w(c, &l->qkv_gate, "blk.%d.attn_qkv_gate.weight", il, err, err_size) &&
+                 get_w(c, &l->beta_alpha, "blk.%d.ssm_beta_alpha.weight", il, err, err_size) &&
+                 get_w(c, &l->conv1d, "blk.%d.ssm_conv1d.weight", il, err, err_size) &&
+                 get_w(c, &l->ssm_dt, "blk.%d.ssm_dt.bias", il, err, err_size) &&
+                 get_w(c, &l->ssm_a, "blk.%d.ssm_a", il, err, err_size) &&
+                 get_w(c, &l->ssm_norm, "blk.%d.ssm_norm.weight", il, err, err_size) &&
+                 get_w(c, &l->ssm_out, "blk.%d.ssm_out.weight", il, err, err_size);
+            l->gdn_state = alloc_f(c, (size_t) c->v_heads * (size_t) c->d_state * (size_t) c->d_state);
+            l->conv_hist = alloc_f(c, (size_t) (c->conv_k - 1) * (size_t) c->conv_ch);
+            ok = ok && l->gdn_state && l->conv_hist && l->conv1d.type == Q4E_T_F32 && l->qkv_gate.rows == c->conv_ch + c->v_heads * c->d_state;
+        } else if (ok) {
+            ok = get_w(c, &l->attn_q, "blk.%d.attn_q.weight", il, err, err_size) &&
+                 get_w(c, &l->attn_k, "blk.%d.attn_k.weight", il, err, err_size) &&
+                 get_w(c, &l->attn_v, "blk.%d.attn_v.weight", il, err, err_size) &&
+                 get_w(c, &l->attn_o, "blk.%d.attn_output.weight", il, err, err_size) &&
+                 get_w(c, &l->attn_q_norm, "blk.%d.attn_q_norm.weight", il, err, err_size) &&
+                 get_w(c, &l->attn_k_norm, "blk.%d.attn_k_norm.weight", il, err, err_size);
+            ok = ok && get_w(c, &l->idx_k, "blk.%d.indexer.k_proj.weight", il, err, err_size) &&
+                 get_w(c, &l->idx_q, "blk.%d.indexer.q_proj.weight", il, err, err_size) &&
+                 get_w(c, &l->idx_k_norm, "blk.%d.indexer.k_norm.weight", il, err, err_size) &&
+                 get_w(c, &l->idx_q_norm, "blk.%d.indexer.q_norm.weight", il, err, err_size);
+            // every attention layer has the same block size
+            uint64_t ratio = 0;
+            ok = ok && q4e_kv_arr_u64(q4e_gguf_find_kv(g, "qwen4exp.attention.compress_ratios"), (uint64_t) il, &ratio) && ratio > 0 &&
+                 (c->kpool == 0 || c->kpool == (int) ratio);
+            c->kpool    = (int) ratio;
+            l->kv_k     = alloc_h(c, (size_t) params->n_ctx * kv_row);
+            l->kv_v     = alloc_h(c, (size_t) params->n_ctx * kv_row);
+            l->idx_raw  = alloc_h(c, (size_t) params->n_ctx * (size_t) c->idx_dim);
+            l->idx_pool = alloc_h(c, (size_t) (params->n_ctx / (ok ? c->kpool : 1) + 1) * (size_t) c->idx_dim);
+            ok = ok && l->kv_k && l->kv_v && l->idx_raw && l->idx_pool && l->attn_q.rows == c->n_head * 2 * c->d_head &&
+                 l->idx_k.rows == c->idx_dim && l->idx_q.rows == c->idx_heads * c->idx_dim;
+        }
+        if (ok && l->ple) {
+            wt conv;
+            ok = get_w(c, &l->ple_key, "blk.%d.ple_key.weight", il, err, err_size) &&
+                 get_w(c, &l->ple_value, "blk.%d.ple_value.weight", il, err, err_size) &&
+                 get_w(c, &l->ple_norm_key, "blk.%d.ple_norm_key.weight", il, err, err_size) &&
+                 get_w(c, &l->ple_norm_query, "blk.%d.ple_norm_query.weight", il, err, err_size) &&
+                 get_w(c, &l->ple_norm_conv, "blk.%d.ple_norm_conv.weight", il, err, err_size) &&
+                 get_w(c, &conv, "blk.%d.ple_conv1d.weight", il, err, err_size);
+            l->ple_conv1d = alloc_f(c, (size_t) c->ple_conv_k * (size_t) c->hc_dim);
+            l->ple_hist   = alloc_f(c, (size_t) (c->ple_conv_k - 1) * (size_t) c->ple_ngram * (size_t) c->hc_dim);
+            ok = ok && l->ple_conv1d && l->ple_hist && conv.cols == c->ple_conv_k && conv.rows == c->hc_dim &&
+                 q4e_dequant(conv.type, conv.data, l->ple_conv1d, (uint64_t) c->ple_conv_k * (uint64_t) c->hc_dim);
+        }
+        if (!ok) {
+            if (err[0] == 0) {
+                snprintf(err, err_size, "bad tensors in layer %d", il);
+            }
+            goto fail;
+        }
+    }
+    if (!get_w(c, &c->head_norm, "output_hc_norm.weight", 0, err, err_size) || !get_w(c, &c->head_down, "output_hc_down.weight", 0, err, err_size) ||
+        !get_w(c, &c->head_up, "output_hc_up.weight", 0, err, err_size) || !get_w(c, &c->output, "output.weight", 0, err, err_size)) {
+        goto fail;
+    }
+
+    const size_t B = MAX_BATCH, n_ctx = (size_t) params->n_ctx;
+    c->n_threads  = q4e_pool_n_threads(c->pool);
+    c->res        = alloc_f(c, B * (size_t) c->hc_dim);
+    c->xn         = alloc_f(c, B * (size_t) c->hc_dim);
+    c->gate       = alloc_f(c, B * (size_t) c->hc_dim);
+    c->mixed      = alloc_f(c, B * (size_t) c->n_embd);
+    c->blk        = alloc_f(c, B * (size_t) c->n_embd);
+    c->big        = alloc_f(c, B * BIG);
+    c->big2       = alloc_f(c, B * BIG);
+    c->small      = alloc_f(c, B * SMALL);
+    c->exy        = alloc_f(c, B * (size_t) c->n_used * (size_t) c->n_embd);
+    c->scores     = alloc_f(c, (size_t) c->n_threads * n_ctx);
+    c->pool_score = alloc_f(c, 2 * (n_ctx / (size_t) (c->kpool ? c->kpool : 1) + 1));
+    c->logits     = alloc_f(c, (size_t) c->n_vocab);
+    c->sel        = malloc(sizeof(int32_t) * B * n_ctx);
+    c->ex         = calloc((size_t) c->n_threads, sizeof(expert_scratch));
+    c->bytes     += sizeof(int32_t) * B * n_ctx;
+    ok = c->res && c->xn && c->gate && c->mixed && c->blk && c->big && c->big2 && c->small && c->exy && c->scores && c->pool_score && c->logits &&
+         c->sel && c->ex && c->kpool > 0 && c->n_expert <= 256 && c->v_heads <= 128;
+    for (size_t t = 0; ok && t < B; t++) {
+        ok = q4e_xq_init(&c->xq[t], MAX_COLS);
+        c->xq[t].fine = params->fine;
+    }
+    for (int th = 0; ok && th < c->n_threads; th++) {
+        c->ex[th].gate = alloc_f(c, B * (size_t) c->n_ff);
+        c->ex[th].up   = alloc_f(c, B * (size_t) c->n_ff);
+        ok = c->ex[th].gate && c->ex[th].up;
+        for (size_t j = 0; ok && j < B; j++) {
+            ok = q4e_xq_init(&c->ex[th].xq[j], c->n_ff);
+            c->ex[th].xq[j].fine = params->fine;
+        }
+    }
+    if (!ok) {
+        snprintf(err, err_size, "out of memory");
+        goto fail;
+    }
+    if (c->bytes > m->runtime_reserve) {
+        snprintf(err, err_size, "the context needs %.2f GiB, more than the runtime reserve of %.2f GiB: lower n_ctx", c->bytes / 1073741824.0,
+                 m->runtime_reserve / 1073741824.0);
+        goto fail;
+    }
+    return c;
+
+fail:
+    q4e_ctx_free(c);
+    return NULL;
+}
+
+void q4e_ctx_free(q4e_ctx * c) {
+    if (!c) {
+        return;
+    }
+    q4e_pool_free(c->pool);
+    for (int il = 0; c->layers && il < c->n_layer; il++) {
+        layer_t * l = &c->layers[il];
+        free(l->gdn_state);
+        free(l->conv_hist);
+        free(l->ple_hist);
+        free(l->ple_conv1d);
+        free(l->kv_k);
+        free(l->kv_v);
+        free(l->idx_raw);
+        free(l->idx_pool);
+    }
+    for (int th = 0; c->ex && th < c->n_threads; th++) {
+        free(c->ex[th].gate);
+        free(c->ex[th].up);
+        for (int j = 0; j < MAX_BATCH; j++) {
+            q4e_xq_free(&c->ex[th].xq[j]);
+        }
+    }
+    for (int t = 0; t < MAX_BATCH; t++) {
+        q4e_xq_free(&c->xq[t]);
+    }
+    free(c->ex);
+    free(c->layers);
+    free(c->tokens);
+    free(c->res);
+    free(c->xn);
+    free(c->gate);
+    free(c->mixed);
+    free(c->blk);
+    free(c->big);
+    free(c->big2);
+    free(c->small);
+    free(c->exy);
+    free(c->scores);
+    free(c->pool_score);
+    free(c->sel);
+    free(c->logits);
+    free(c);
+}
+
+void q4e_ctx_set_tap(q4e_ctx * c, q4e_tap_fn fn, void * user_data) {
+    c->tap    = fn;
+    c->tap_ud = user_data;
+}
+
+// one chunk of at most MAX_BATCH tokens through all layers
+static bool eval_chunk(q4e_ctx * c, const int32_t * tokens, int T, bool want_logits) {
+    const int ne = c->n_embd, hd = c->hc_dim;
+    c->pos0 = c->n_past;
+    c->T    = T;
+
+    uint64_t rows[MAX_BATCH];
+    for (int t = 0; t < T; t++) {
+        if (tokens[t] < 0 || tokens[t] >= c->n_vocab) {
+            return false;
+        }
+        rows[t]                 = (uint64_t) tokens[t];
+        c->tokens[c->pos0 + t] = tokens[t];
+    }
+    if (!read_rows(c, c->m->token_embd, rows, T, c->mixed, (size_t) ne, 1)) {
+        return false;
+    }
+    tap(c, "model.input_embed", -1, c->mixed, ne);
+    // the wide residual starts as hc copies of the embedding
+    for (int t = 0; t < T; t++) {
+        for (int s = 0; s < c->hc; s++) {
+            memcpy(c->res + (size_t) t * hd + s * ne, c->mixed + (size_t) t * ne, sizeof(float) * (size_t) ne);
+        }
+    }
+
+    float inject[MAX_BATCH * MAX_HC];
+    for (int il = 0; il < c->n_layer; il++) {
+        layer_t * l = &c->layers[il];
+        if (l->ple && !layer_ple(c, l, T, il)) {
+            return false;
+        }
+        hc_mix(c, &l->hc_attn_norm, &l->hc_attn_down, &l->hc_attn_up, T, inject, il);
+        if (l->recr) {
+            layer_gdn(c, l, T, il);
+        } else {
+            layer_attn(c, l, T, il);
+        }
+        hc_combine(c, T, inject, il);
+
+        hc_mix(c, &l->hc_ffn_norm, &l->hc_ffn_down, &l->hc_ffn_up, T, inject, il);
+        if (!layer_ffn(c, l, T, il)) {
+            return false;
+        }
+        hc_combine(c, T, inject, il);
+        tap(c, "l_last", il, c->res, hd);
+    }
+    c->n_past += T;
+
+    if (want_logits) {
+        // the final mixer is the output norm; only the last token needs it
+        if (T > 1) {
+            memmove(c->res, c->res + (size_t) (T - 1) * hd, sizeof(float) * (size_t) hd);
+        }
+        hc_mix(c, &c->head_norm, &c->head_down, &c->head_up, 1, NULL, -1);
+        tap(c, "result_norm", -1, c->mixed, ne);
+        mvb(c, &c->output, c->mixed, (size_t) ne, c->logits, (size_t) c->n_vocab, 1);
+        tap(c, "result_output", -1, c->logits, c->n_vocab);
+    }
+    return true;
+}
+
+bool q4e_eval_batch(q4e_ctx * c, const int32_t * tokens, int n) {
+    if (n <= 0 || c->n_past + n > c->params.n_ctx) {
+        return false;
+    }
+    for (int i = 0; i < n;) {
+        const int T = n - i < MAX_BATCH ? n - i : MAX_BATCH;
+        if (!eval_chunk(c, tokens + i, T, i + T == n)) {
+            return false;
+        }
+        i += T;
+    }
+    return true;
+}
+
+bool q4e_eval(q4e_ctx * c, int32_t token) {
+    return q4e_eval_batch(c, &token, 1);
+}
+
+const float * q4e_logits(const q4e_ctx * c) {
+    return c->logits;
+}
+
+int q4e_n_vocab(const q4e_ctx * c) {
+    return c->n_vocab;
+}
+
+int q4e_n_past(const q4e_ctx * c) {
+    return c->n_past;
+}
+
+uint64_t q4e_ctx_bytes(const q4e_ctx * c) {
+    return c->bytes;
+}

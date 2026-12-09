@@ -1,0 +1,418 @@
+#include "q4e_cache.h"
+
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <time.h>
+#include <unistd.h>
+
+#define PAGE      16384
+#define MAX_POOLS 8
+#define MAX_FREQ  3
+
+typedef struct {
+    int32_t  layer; // -1 if the slot is free
+    int32_t  expert;
+    uint8_t  freq;
+    uint32_t epoch; // the request that last used the slot; slots of the current request are not evicted
+} slot_t;
+
+// layers with experts of about the same size share a pool of equal slots
+typedef struct {
+    size_t    slot_bytes;
+    uint64_t  host_bytes; // all experts of the layers of the pool
+    int32_t   n_slots;
+    int32_t   n_used;
+    int32_t   hand;
+    uint8_t * slab;
+    slot_t *  slots;
+} pool_t;
+
+// one part of one expert, so that a single miss is still read in parallel
+typedef struct {
+    int32_t   layer;
+    int32_t   expert;
+    int32_t   part;
+    uint8_t * dst;
+} job_t;
+
+struct q4e_cache {
+    int               n_layers;
+    q4e_cache_layer * layers;
+    int *             layer_pool;
+    int32_t **        map; // map[layer][expert] is the slot, -1 if not cached
+    pool_t            pools[MAX_POOLS];
+    int               n_pools;
+    uint8_t *         slab;
+    size_t            slab_bytes;
+    uint32_t          epoch;
+    q4e_cache_stats   stats;
+    FILE *            trace;
+
+    // read workers: the caller fills jobs, wakes the workers and reads along with them
+    pthread_t *     threads;
+    int             n_threads;
+    pthread_mutex_t mutex;
+    pthread_cond_t  cond_work;
+    pthread_cond_t  cond_done;
+    job_t *         jobs;
+    int             jobs_cap;
+    int             n_jobs;
+    atomic_int      next_job;
+    atomic_bool     io_error;
+    uint64_t        generation;
+    int             n_active;
+    bool            stop;
+};
+
+static uint64_t now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t) ts.tv_sec * 1000000000ull + (uint64_t) ts.tv_nsec;
+}
+
+static bool read_full(int fd, uint8_t * dst, size_t n, uint64_t off) {
+    while (n > 0) {
+        ssize_t r = pread(fd, dst, n, (off_t) off);
+        if (r <= 0) {
+            return false;
+        }
+        dst += r;
+        off += (uint64_t) r;
+        n   -= (size_t) r;
+    }
+    return true;
+}
+
+static void run_jobs(q4e_cache * c) {
+    for (;;) {
+        int i = atomic_fetch_add(&c->next_job, 1);
+        if (i >= c->n_jobs) {
+            break;
+        }
+        const job_t *           j = &c->jobs[i];
+        const q4e_cache_layer * l = &c->layers[j->layer];
+        const int p = j->part;
+        if (!read_full(l->fd, j->dst + l->slot_off[p], l->bytes[p], l->file_off[p] + (uint64_t) j->expert * l->bytes[p])) {
+            atomic_store(&c->io_error, true);
+        }
+    }
+}
+
+static void * worker(void * arg) {
+    q4e_cache * c    = arg;
+    uint64_t    seen = 0;
+    pthread_mutex_lock(&c->mutex);
+    for (;;) {
+        while (!c->stop && c->generation == seen) {
+            pthread_cond_wait(&c->cond_work, &c->mutex);
+        }
+        if (c->stop) {
+            break;
+        }
+        seen = c->generation;
+        c->n_active++;
+        pthread_mutex_unlock(&c->mutex);
+        run_jobs(c);
+        pthread_mutex_lock(&c->mutex);
+        c->n_active--;
+        pthread_cond_signal(&c->cond_done);
+    }
+    pthread_mutex_unlock(&c->mutex);
+    return NULL;
+}
+
+// reads all queued jobs; returns after every worker is idle again, so the job list can be reused
+static bool flush_jobs(q4e_cache * c) {
+    if (c->n_jobs == 0) {
+        return true;
+    }
+    uint64_t t0 = now_ns();
+    atomic_store(&c->io_error, false);
+    atomic_store(&c->next_job, 0);
+    bool wake = c->n_threads > 0;
+    if (wake) {
+        pthread_mutex_lock(&c->mutex);
+        c->generation++;
+        pthread_cond_broadcast(&c->cond_work);
+        pthread_mutex_unlock(&c->mutex);
+    }
+    run_jobs(c);
+    // all jobs are taken; a worker that wakes late must find none until the next flush
+    atomic_store(&c->next_job, 1 << 30);
+    if (c->n_threads > 0) {
+        pthread_mutex_lock(&c->mutex);
+        while (c->n_active > 0) {
+            pthread_cond_wait(&c->cond_done, &c->mutex);
+        }
+        pthread_mutex_unlock(&c->mutex);
+    }
+    c->stats.read_ns += now_ns() - t0;
+    return !atomic_load(&c->io_error);
+}
+
+// clock with a use counter: a slot is evicted when the hand finds its counter at zero
+static int32_t alloc_slot(q4e_cache * c, pool_t * p) {
+    if (p->n_used < p->n_slots) {
+        return p->n_used++;
+    }
+    for (int64_t step = 0; step < (int64_t) p->n_slots * (MAX_FREQ + 2); step++) {
+        int32_t  s    = p->hand;
+        slot_t * slot = &p->slots[s];
+        p->hand = (p->hand + 1) % p->n_slots;
+        if (slot->epoch == c->epoch) {
+            continue;
+        }
+        if (slot->freq == 0) {
+            if (slot->layer >= 0) {
+                c->map[slot->layer][slot->expert] = -1;
+                c->stats.evictions++;
+            }
+            return s;
+        }
+        slot->freq--;
+    }
+    return -1;
+}
+
+q4e_cache * q4e_cache_create(const q4e_cache_layer * layers, int n_layers, size_t max_bytes, int n_threads, bool wire, const char * trace_path) {
+    q4e_cache * c = calloc(1, sizeof(*c));
+    if (!c) {
+        return NULL;
+    }
+    pthread_mutex_init(&c->mutex, NULL);
+    pthread_cond_init(&c->cond_work, NULL);
+    pthread_cond_init(&c->cond_done, NULL);
+    c->n_layers   = n_layers;
+    c->layers     = malloc(sizeof(*layers) * (size_t) n_layers);
+    c->layer_pool = malloc(sizeof(int) * (size_t) n_layers);
+    c->map        = calloc((size_t) n_layers, sizeof(*c->map));
+    if (!c->layers || !c->layer_pool || !c->map) {
+        q4e_cache_free(c);
+        return NULL;
+    }
+    memcpy(c->layers, layers, sizeof(*layers) * (size_t) n_layers);
+
+    // a layer joins the first pool whose slots are at most 5% larger than its experts
+    uint64_t host_total = 0;
+    int      max_ids    = 0;
+    for (int il = 0; il < n_layers; il++) {
+        q4e_cache_layer * l    = &c->layers[il];
+        size_t            size = 0;
+        for (int p = 0; p < Q4E_EXPERT_PARTS; p++) {
+            l->slot_off[p] = size;
+            size          += l->bytes[p];
+        }
+        size = (size + PAGE - 1) / PAGE * PAGE;
+        int ip = 0;
+        for (; ip < c->n_pools; ip++) {
+            size_t a = c->pools[ip].slot_bytes, b = size;
+            if ((a > b ? a - b : b - a) * 20 <= (a > b ? a : b)) {
+                break;
+            }
+        }
+        if (ip == MAX_POOLS) {
+            q4e_cache_free(c);
+            return NULL;
+        }
+        if (ip == c->n_pools) {
+            c->n_pools++;
+        }
+        pool_t * pool = &c->pools[ip];
+        if (size > pool->slot_bytes) {
+            pool->slot_bytes = size;
+        }
+        pool->host_bytes += (uint64_t) size * (uint64_t) l->n_expert;
+        host_total       += (uint64_t) size * (uint64_t) l->n_expert;
+        c->layer_pool[il] = ip;
+        c->map[il]        = malloc(sizeof(int32_t) * (size_t) l->n_expert);
+        if (!c->map[il]) {
+            q4e_cache_free(c);
+            return NULL;
+        }
+        for (int32_t e = 0; e < l->n_expert; e++) {
+            c->map[il][e] = -1;
+        }
+        if (l->n_expert > max_ids) {
+            max_ids = l->n_expert;
+        }
+    }
+
+    // the budget is split by the size of the experts, so each pool caches the same share of its experts
+    if (max_bytes > host_total) {
+        max_bytes = (size_t) host_total;
+    }
+    for (int ip = 0; ip < c->n_pools; ip++) {
+        pool_t * pool = &c->pools[ip];
+        pool->n_slots = (int32_t) ((double) max_bytes * ((double) pool->host_bytes / (double) host_total) / (double) pool->slot_bytes);
+        c->slab_bytes += (size_t) pool->n_slots * pool->slot_bytes;
+    }
+    if (c->slab_bytes == 0) {
+        q4e_cache_free(c);
+        return NULL;
+    }
+    c->slab = mmap(NULL, c->slab_bytes, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    if (c->slab == MAP_FAILED) {
+        c->slab = NULL;
+        q4e_cache_free(c);
+        return NULL;
+    }
+    if (wire && mlock(c->slab, c->slab_bytes) != 0) {
+        fprintf(stderr, "q4e: cannot wire the expert cache, it stays pageable\n");
+    }
+    size_t off = 0;
+    for (int ip = 0; ip < c->n_pools; ip++) {
+        pool_t * pool = &c->pools[ip];
+        pool->slab  = c->slab + off;
+        off        += (size_t) pool->n_slots * pool->slot_bytes;
+        pool->slots = malloc(sizeof(slot_t) * (size_t) (pool->n_slots ? pool->n_slots : 1));
+        if (!pool->slots) {
+            q4e_cache_free(c);
+            return NULL;
+        }
+        for (int32_t s = 0; s < pool->n_slots; s++) {
+            pool->slots[s] = (slot_t) { -1, -1, 0, 0 };
+        }
+    }
+
+    c->jobs_cap = max_ids * Q4E_EXPERT_PARTS;
+    c->jobs     = malloc(sizeof(job_t) * (size_t) c->jobs_cap);
+    c->threads  = calloc((size_t) (n_threads > 0 ? n_threads : 1), sizeof(pthread_t));
+    if (!c->jobs || !c->threads) {
+        q4e_cache_free(c);
+        return NULL;
+    }
+    // the caller reads too, so n_threads - 1 workers
+    for (int i = 0; i < n_threads - 1; i++) {
+        if (pthread_create(&c->threads[c->n_threads], NULL, worker, c) == 0) {
+            c->n_threads++;
+        }
+    }
+    if (trace_path) {
+        c->trace = fopen(trace_path, "wb");
+        if (c->trace) {
+            int32_t head[2] = { n_layers, max_ids };
+            fwrite("Q4ET", 1, 4, c->trace);
+            fwrite(head, sizeof(int32_t), 2, c->trace);
+        }
+    }
+    return c;
+}
+
+void q4e_cache_free(q4e_cache * c) {
+    if (!c) {
+        return;
+    }
+    pthread_mutex_lock(&c->mutex);
+    c->stop = true;
+    pthread_cond_broadcast(&c->cond_work);
+    pthread_mutex_unlock(&c->mutex);
+    for (int i = 0; i < c->n_threads; i++) {
+        pthread_join(c->threads[i], NULL);
+    }
+    if (c->trace) {
+        fclose(c->trace);
+    }
+    if (c->slab) {
+        munmap(c->slab, c->slab_bytes);
+    }
+    for (int ip = 0; ip < c->n_pools; ip++) {
+        free(c->pools[ip].slots);
+    }
+    if (c->map) {
+        for (int il = 0; il < c->n_layers; il++) {
+            free(c->map[il]);
+        }
+    }
+    free(c->map);
+    free(c->layers);
+    free(c->layer_pool);
+    free(c->jobs);
+    free(c->threads);
+    pthread_mutex_destroy(&c->mutex);
+    pthread_cond_destroy(&c->cond_work);
+    pthread_cond_destroy(&c->cond_done);
+    free(c);
+}
+
+bool q4e_cache_get(q4e_cache * c, int layer, const int32_t * ids, int n, const uint8_t ** out) {
+    if (layer < 0 || layer >= c->n_layers) {
+        return false;
+    }
+    const q4e_cache_layer * l    = &c->layers[layer];
+    pool_t *                pool = &c->pools[c->layer_pool[layer]];
+    int32_t *               map  = c->map[layer];
+    if (c->trace) {
+        int32_t rec[2] = { layer, n };
+        fwrite(rec, sizeof(int32_t), 2, c->trace);
+        fwrite(ids, sizeof(int32_t), (size_t) n, c->trace);
+    }
+    c->epoch++;
+    c->n_jobs = 0;
+    bool ok = true;
+    for (int i = 0; i < n && ok; i++) {
+        int32_t e = ids[i];
+        if (e < 0 || e >= l->n_expert) {
+            ok = false;
+            break;
+        }
+        int32_t s = map[e];
+        if (s >= 0) {
+            slot_t * slot = &pool->slots[s];
+            if (slot->freq < MAX_FREQ) {
+                slot->freq++;
+            }
+            slot->epoch = c->epoch;
+            c->stats.hits++;
+        } else {
+            s = alloc_slot(c, pool);
+            if (s < 0 || c->n_jobs + Q4E_EXPERT_PARTS > c->jobs_cap) {
+                ok = false;
+                break;
+            }
+            pool->slots[s] = (slot_t) { layer, e, 1, c->epoch };
+            map[e]         = s;
+            for (int p = 0; p < Q4E_EXPERT_PARTS; p++) {
+                c->jobs[c->n_jobs++] = (job_t) { layer, e, p, pool->slab + (size_t) s * pool->slot_bytes };
+            }
+            c->stats.misses++;
+            c->stats.read_bytes += l->bytes[0] + l->bytes[1] + l->bytes[2];
+        }
+        out[i] = pool->slab + (size_t) s * pool->slot_bytes;
+    }
+    if (!flush_jobs(c)) {
+        ok = false;
+    }
+    if (!ok) {
+        // the slots of this request may hold partial data
+        for (int i = 0; i < c->n_jobs; i += Q4E_EXPERT_PARTS) {
+            int32_t s = map[c->jobs[i].expert];
+            map[c->jobs[i].expert] = -1;
+            pool->slots[s] = (slot_t) { -1, -1, 0, 0 };
+        }
+    }
+    return ok;
+}
+
+const q4e_cache_layer * q4e_cache_layer_info(const q4e_cache * c, int layer) {
+    return layer >= 0 && layer < c->n_layers ? &c->layers[layer] : NULL;
+}
+
+q4e_cache_stats q4e_cache_get_stats(const q4e_cache * c) {
+    return c->stats;
+}
+
+size_t q4e_cache_bytes(const q4e_cache * c) {
+    return c->slab_bytes;
+}
+
+int32_t q4e_cache_n_slots(const q4e_cache * c) {
+    int32_t n = 0;
+    for (int ip = 0; ip < c->n_pools; ip++) {
+        n += c->pools[ip].n_slots;
+    }
+    return n;
+}

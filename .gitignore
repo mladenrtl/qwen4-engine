@@ -1,0 +1,9 @@
+build/
+ref/llama-build/
+ref/*.log
+ref/runs/*
+!ref/runs/p-*.txt
+!ref/runs/chat-long.txt
+*.q4e
+*.o
+.DS_Store

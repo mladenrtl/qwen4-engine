@@ -1,0 +1,42 @@
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#define Q4E_EXPERT_PARTS 3 // gate, up, down
+
+// where the experts of one layer are in the model file, and in a cache slot
+typedef struct {
+    int      fd;                           // direct I/O descriptor of the file
+    int32_t  n_expert;
+    uint32_t type[Q4E_EXPERT_PARTS];       // tensor type of each part
+    uint64_t file_off[Q4E_EXPERT_PARTS];   // offset of expert 0 of each part
+    size_t   bytes[Q4E_EXPERT_PARTS];      // bytes of one expert of each part
+    size_t   slot_off[Q4E_EXPERT_PARTS];   // offset of each part in a slot, set by q4e_cache_create
+} q4e_cache_layer;
+
+typedef struct {
+    uint64_t hits;
+    uint64_t misses;
+    uint64_t evictions;
+    uint64_t read_bytes;
+    uint64_t read_ns; // wall time spent waiting for the reads
+} q4e_cache_stats;
+
+typedef struct q4e_cache q4e_cache;
+
+// keeps the most used experts in one wired block of at most max_bytes; the layers are copied
+// trace_path, if not NULL, records every request for offline replay
+q4e_cache * q4e_cache_create(const q4e_cache_layer * layers, int n_layers, size_t max_bytes, int n_threads, bool wire, const char * trace_path);
+void        q4e_cache_free(q4e_cache * c);
+
+// makes the n experts of a layer resident and returns their slots in out; a missing expert is read from the file
+// the slots stay valid until the next call
+// returns false on a read error, or if the layer needs more distinct experts than its pool has slots
+bool q4e_cache_get(q4e_cache * c, int layer, const int32_t * ids, int n, const uint8_t ** out);
+
+const q4e_cache_layer * q4e_cache_layer_info(const q4e_cache * c, int layer);
+q4e_cache_stats         q4e_cache_get_stats(const q4e_cache * c);
+size_t                  q4e_cache_bytes(const q4e_cache * c);  // size of the wired block
+int32_t                 q4e_cache_n_slots(const q4e_cache * c); // over all pools

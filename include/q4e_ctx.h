@@ -1,0 +1,35 @@
+#pragma once
+
+#include "q4e_model.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct {
+    int  n_ctx;     // max tokens of the sequence
+    int  n_threads;
+    bool exact;     // debug: decode the weights to float for every product; slow, no input rounding
+    bool fine;      // inputs of the quantized products with about 15 bits instead of 8, see q4e_xq
+} q4e_ctx_params;
+
+// called with intermediate values, named like the graph tensors of llama.cpp; layer is -1 outside the layers
+typedef void (*q4e_tap_fn)(void * user_data, const char * name, int layer, const float * data, int n);
+
+typedef struct q4e_ctx q4e_ctx;
+
+q4e_ctx_params q4e_ctx_params_default(void);
+
+// the state of one sequence; its memory must fit in the runtime reserve of the model
+q4e_ctx * q4e_ctx_create(q4e_model * m, const q4e_ctx_params * params, char * err, size_t err_size);
+void      q4e_ctx_free(q4e_ctx * c);
+void      q4e_ctx_set_tap(q4e_ctx * c, q4e_tap_fn fn, void * user_data);
+
+// appends one token to the sequence and computes the logits of the next one
+bool          q4e_eval(q4e_ctx * c, int32_t token);
+// appends n tokens, processed in chunks, and computes the logits after the last one; much faster than n calls of q4e_eval
+bool          q4e_eval_batch(q4e_ctx * c, const int32_t * tokens, int n);
+const float * q4e_logits(const q4e_ctx * c);
+int           q4e_n_vocab(const q4e_ctx * c);
+int           q4e_n_past(const q4e_ctx * c);
+uint64_t      q4e_ctx_bytes(const q4e_ctx * c);
