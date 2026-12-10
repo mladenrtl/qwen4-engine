@@ -80,4 +80,15 @@ Decisions (2026-12-09): hard cap 10 GB for the whole process, text chat plus the
   - a client that disconnects stops the generation; text is streamed in whole UTF-8 characters; tool call markup is never streamed as text
   - tests: `make test-server MODEL=...` (37 checks over HTTP, all pass) and `tests/test-openai-client.py` with the official openai package 1.58.1 (models, chat, stream, tool round trip: all pass)
   - not done: several requests at once, `tool_choice` required or a named function, JSON mode / response_format, logprobs, the older `/v1/completions` and embeddings endpoints, images; a conversation that is edited or branched re-evaluates from the start (about 22 tok/s)
+- [x] 5.3 128K context, measured 2026-12-10 with `build/q4e-gen ref/runs/p-long.txt 200` (2,666-token prompt, 200 generated; `q4e-gen` got `--ctx N`):
+
+  | run | expert cache | prompt tok/s | generation tok/s | hits | read wait | peak resident |
+  |---|---|---|---|---|---|---|
+  | default context, 10 GB | 7.40 GiB | 22.8 | 18.2 | 94.2% | 11.1 ms | 9.92 GiB |
+  | `--ctx 131072`, 10 GB | 4.50 GiB | 14.5 | 14.8 | 86.3% | 23.5 ms | 8.86 GiB |
+  | `--ctx 131072 --limit 13` | 7.50 GiB | 23.0 | 16.3 | 94.4% | 10.9 ms | 11.59 GiB |
+
+  - `--limit 13` gives 128K the same cache and hit rate as the default, but it is above the 10 GB cap
+  - generation at 128K with 13 GB is still 6 ms/token slower than the default with the same read wait, so something in compute grows with `n_ctx`, not with the tokens used; not investigated (one run each, so part may be noise)
+  - not measured: a context actually filled toward 128K (about 100 minutes of prompt); resident memory grows as the attention cache fills, up to the reserve of about 3 GiB
 

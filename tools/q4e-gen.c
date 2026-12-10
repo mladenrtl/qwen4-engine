@@ -1,5 +1,5 @@
 // evaluates the prompt tokens of a reference dump, then generates greedily; prints the text and the timings
-// usage: q4e-gen MODEL.gguf PROMPT [n_predict=200] [--coarse] [--trace FILE] [--limit GIB] [--replay] [--save-tokens FILE]
+// usage: q4e-gen MODEL.gguf PROMPT [n_predict=200] [--ctx N] [--coarse] [--trace FILE] [--limit GIB] [--replay] [--save-tokens FILE]
 // PROMPT is a reference dump (its tokens are the prompt) or a text file with the full prompt, control tokens included
 // --save-tokens writes the prompt and the generated tokens as int32, for ref-dump -i
 // --replay: afterwards feeds the generated tokens again on a new context, in chunks of 1, 2, 4 and 8, to time chunked evaluation
@@ -48,7 +48,7 @@ static void print_token(const q4e_kv * kv, const uint8_t ** index, int32_t id) {
 
 int main(int argc, char ** argv) {
     if (argc < 3) {
-        fprintf(stderr, "usage: %s MODEL.gguf DUMP.bin [n_predict] [--coarse] [--trace FILE] [--limit GIB]\n", argv[0]);
+        fprintf(stderr, "usage: %s MODEL.gguf DUMP.bin [n_predict] [--ctx N] [--coarse] [--trace FILE] [--limit GIB]\n", argv[0]);
         return 1;
     }
     q4e_params     mp = q4e_params_default();
@@ -67,6 +67,8 @@ int main(int argc, char ** argv) {
             mp.trace_path = argv[++i];
         } else if (strcmp(argv[i], "--limit") == 0 && i + 1 < argc) {
             mp.mem_limit = (uint64_t) (atof(argv[++i]) * 1073741824.0);
+        } else if (strcmp(argv[i], "--ctx") == 0 && i + 1 < argc) {
+            cp.n_ctx = atoi(argv[++i]);
         } else {
             n_predict = atoi(argv[i]);
         }

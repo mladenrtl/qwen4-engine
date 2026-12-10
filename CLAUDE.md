@@ -7,7 +7,7 @@ A C library and tools that run Qwen4-35B-A3B (GGUF architecture `qwen4exp`) on a
 ## Working rules
 
 - Work one task at a time: finish it, write the result into `TASKS.md`, report, and wait for a go-ahead before the next task.
-- Commit only when asked. Nothing is pushed.
+- Commit only when asked.
 - `~/.unsloth/llama.cpp` is the read-only source of truth for the model (`src/models/qwen4exp.cpp`). Never modify it, and do not use its old `build/`; the reference build lives in `ref/llama-build`.
 - Do not rebuild a binary in `build/` while a background run is using it.
 - The 10 GB cap is a hard limit. Check peak resident memory after any change to the cache, the context or buffers.
@@ -41,12 +41,12 @@ build/test-forward <file1> ref/runs/short-metal.bin [--layers] [--exact|--coarse
 
 ```
 build/q4e-chat <file1> [-p "..."] [--think] [--ctx N] [--limit GB] [--tools FILE --tool-cmd CMD]
-build/q4e-server <file1> [--port 18081] [--ctx 32768] [--limit GB] [--api-key KEY]
+build/q4e-server <file1> [--port 18081] [--ctx 32768] [--limit GB] [--api-key KEY]   # default port 8080
 build/q4e-gen <file1> <dump-or-text-file> <n>      # benchmark generation
 ```
 
-- Contexts up to about 40K tokens fit the 10 GB cap. `--ctx 65536` shrinks the expert cache to 6.0 GiB; `--ctx 131072` needs `--limit 13` to stay fast.
-- pi agent: `pi --provider llama-cpp --model qwen4 --thinking off` (server on port 18081). The server ignores the model name.
+- Contexts up to about 40K tokens fit the 10 GB cap. `--ctx 65536` shrinks the expert cache to 6.0 GiB; `--ctx 131072` within 10 GB runs at about 15 tok/s; `--limit 13` restores normal prompt speed and 16 tok/s generation but goes over the 10 GB cap, and a context filled toward 128K has not been tested (task 5.3).
+- pi agent: start the server with `--port 18081`, then `pi --provider llama-cpp --model qwen4 --thinking off`. The server ignores the model name.
 - `~/.pi/agent/models.json` holds plaintext API keys. Never print it whole; read only ids and base URLs with `jq`.
 
 ## Layout
@@ -78,6 +78,6 @@ build/q4e-gen <file1> <dump-or-text-file> <n>      # benchmark generation
 - **Cache size matters, the eviction rule does not.** Clock eviction is about as good as LRU here; see task 1.5 before trying another rule.
 - Prompt evaluation runs in chunks of 32 tokens, layer by layer. A first request from an agent with a long system prompt (pi: about 4,200 tokens) takes about 3.5 minutes.
 
-## Numbers to compare against
+## Numbers to compare against (measured 2026-12-10; `TASKS.md` has the current ones)
 
 Generation 18.6-20 tok/s, prompt 22-25 tok/s, expert cache hits 92-95%, peak resident memory about 9.9 GiB. llama.cpp on the same machine: 12.3 tok/s at 17.6 GB.
