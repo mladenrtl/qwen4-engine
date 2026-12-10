@@ -16,10 +16,10 @@ The model is 32 GB on disk. Only about 3B parameters are active per token, so th
 make
 ```
 
-You need Apple clang and an Apple Silicon Mac. The tools take the first file of the split GGUF and find the second next to it:
+You need Apple clang and an Apple Silicon Mac, and the `UD-Q4_K_S` GGUF of Qwen4-35B-A3B (two files). Point `M` at the first file, wherever you keep it; the tools find the second file next to it:
 
 ```sh
-M=~/.unsloth/studio/models/Qwen4-35B-A3B-GGUF/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf
+M=/path/to/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf
 ```
 
 ## Chat in the terminal
@@ -49,10 +49,10 @@ It handles one request at a time. A request that continues the previous conversa
 
 ## Pi agent
 
-Start the server as above, then add a provider to `~/.pi/agent/models.json` (the server ignores the model name, and checks the key only when started with `--api-key`):
+Start the server as above, then add a provider to the `providers` object in `~/.pi/agent/models.json`. The provider name (`my-provider` here) and the model id are yours to choose: the server ignores the model id, and checks the key only when started with `--api-key`.
 
 ```json
-"llama-cpp": {
+"my-provider": {
   "baseUrl": "http://localhost:18081/v1",
   "api": "openai-completions",
   "apiKey": "none",
@@ -61,7 +61,7 @@ Start the server as above, then add a provider to `~/.pi/agent/models.json` (the
 ```
 
 ```sh
-pi --provider llama-cpp --model qwen4 --thinking off
+pi --provider my-provider --model qwen4 --thinking off
 ```
 
 The first request of each pi session reads about 4,200 tokens of system prompt and tools, which takes about 3.5 minutes. After that, each turn only reads the new messages.

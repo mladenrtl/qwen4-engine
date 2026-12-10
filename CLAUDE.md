@@ -8,14 +8,14 @@ A C library and tools that run Qwen4-35B-A3B (GGUF architecture `qwen4exp`) on a
 
 - Work one task at a time: finish it, write the result into `TASKS.md`, report, and wait for a go-ahead before the next task.
 - Commit only when asked.
-- `~/.unsloth/llama.cpp` is the read-only source of truth for the model (`src/models/qwen4exp.cpp`). Never modify it, and do not use its old `build/`; the reference build lives in `ref/llama-build`.
+- The llama.cpp checkout next to this repo (`../llama.cpp`, where the Makefile looks for it) is the read-only source of truth for the model (`src/models/qwen4exp.cpp`). Never modify it, and do not use its old `build/`; the reference build lives in `ref/llama-build`.
 - Do not rebuild a binary in `build/` while a background run is using it.
 - The 10 GB cap is a hard limit. Check peak resident memory after any change to the cache, the context or buffers.
 
 ## Model files
 
 ```
-M=~/.unsloth/studio/models/Qwen4-35B-A3B-GGUF/UD-Q4_K_S
+M=<folder with the GGUF files>   # this machine's location is in CLAUDE.local.md
 $M/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf   # 21.6 GiB: dense weights and experts
 $M/Qwen4-35B-A3B-UD-Q4_K_S-00002-of-00002.gguf   # 11.0 GiB: Engram table
 ```
@@ -46,7 +46,7 @@ build/q4e-gen <file1> <dump-or-text-file> <n>      # benchmark generation
 ```
 
 - Contexts up to about 40K tokens fit the 10 GB cap. `--ctx 65536` shrinks the expert cache to 6.0 GiB; `--ctx 131072` within 10 GB runs at about 15 tok/s; `--limit 13` restores normal prompt speed and 16 tok/s generation but goes over the 10 GB cap, and a context filled toward 128K has not been tested (task 5.3).
-- pi agent: start the server with `--port 18081`, then `pi --provider llama-cpp --model qwen4 --thinking off`. The server ignores the model name.
+- pi agent: start the server with `--port 18081`, then `pi --provider <name> --model <id> --thinking off`, with the provider name and model id from the user's pi config (CLAUDE.local.md has this machine's). The server ignores the model id.
 - `~/.pi/agent/models.json` holds plaintext API keys. Never print it whole; read only ids and base URLs with `jq`.
 
 ## Layout
