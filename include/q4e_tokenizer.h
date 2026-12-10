@@ -16,6 +16,10 @@ void            q4e_tokenizer_free(q4e_tokenizer * t);
 // parse_special: control tokens such as <|im_start|> in the text become their token, else they are plain text
 int q4e_tokenize(const q4e_tokenizer * t, const char * text, size_t len, bool parse_special, int32_t * out, int max);
 
+// like q4e_tokenize with parse_special, but control tokens are not recognized inside the n_plain byte ranges
+// plain[2 * i] .. plain[2 * i + 1] (sorted, not overlapping): text from a user or a tool that sits between template text
+int q4e_tokenize_ranges(const q4e_tokenizer * t, const char * text, size_t len, const size_t * plain, int n_plain, int32_t * out, int max);
+
 // the bytes of a token; writes at most cap bytes and returns the full length
 int  q4e_token_bytes(const q4e_tokenizer * t, int32_t id, char * buf, int cap);
 bool q4e_token_is_special(const q4e_tokenizer * t, int32_t id);

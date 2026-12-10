@@ -1,0 +1,6 @@
+<|im_start|>system
+Reasoning effort is set to off.<|im_end|>
+<|im_start|>user
+Write a Python function that merges overlapping intervals, with type hints and a short docstring, then show two example calls.<|im_end|>
+<|im_start|>assistant
+<think></think>

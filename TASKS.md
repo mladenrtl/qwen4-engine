@@ -53,5 +53,31 @@ Decisions (2026-12-09): hard cap 10 GB for the whole process, text chat plus the
 
 ## Phase 4 - correctness and speed
 - [x] 4.1 Longer prompt compared (2,666 tokens, see 3.3 and 3.3b)
-- [ ] 4.1b More prompts of different kinds (code, other languages, multi-turn) against llama.cpp
+- [x] 4.1b Five more prompt types against llama.cpp Metal (`ref/runs/cases/*.txt`): the engine generates up to 250 tokens greedily, llama.cpp scores the same tokens, every 3rd position of the answer is compared (`q4e-gen --save-tokens`, `ref-dump -i`, `test-forward`):
+  - Python code 84 of 84 next tokens equal (mean KL 0.0005); Serbian 83 of 84 (0.0019); Chinese 84 of 84 (0.0002); multi-turn with a system message 38 of 38 (0.0022); thinking mode 84 of 84 (0.0042). Total 373 of 374.
+  - the chat tool's `--think` mode was run for the first time and works
+  - not covered: tool calling, images, prompts with tokens typed as control tokens by the user, contexts beyond 2,750 tokens in a real chat
 - [ ] 4.2 Optional Metal path for the dense layers, sharing the wired slab without copy
+
+## Phase 5 - tool calling and serving
+- [x] 5.1 Tool calling in the chat CLI:
+  - `src/json.c` (JSON parser and writer), `src/chat.c` (the model's chat format: tool declarations, tool results, earlier answers with tool calls, a renderer for OpenAI-style message lists, and a parser for tool calls in an answer)
+  - `build/q4e-chat --tools FILE [--tool-cmd CMD]`: calls are printed; results come from the command (tool name in `Q4E_TOOL_NAME`, arguments as JSON on stdin) or are typed in; examples in `examples/tools.json` and `examples/tool.sh`
+  - format check: for 5 conversations (plain, thinking, tools with out-of-order results and non-ASCII text, nested arguments, tool call and results) the engine builds exactly the tokens of llama.cpp's rendering of the model's template (`build/ref-render`, expected files in `tests/chat/`, part of `make test`)
+  - model check against llama.cpp Metal: prompt leading to a tool call 47 of 47 next tokens equal, answer from tool results 14 of 14
+  - live: one question produced three tool calls in one answer (two weather, one multiply) with typed arguments, and a correct final answer from the results; typing a result by hand works too
+  - not done: `tool_choice` (forcing or forbidding a call), a grammar that guarantees a well-formed call, images in tool results
+- [x] 5.1b Fixes from the code review of 5.1 (10 findings, all fixed; tests in `tests/test-chat.c`, part of `make test`):
+  - tool calls: only complete, well-formed calls are returned; text inside a parameter value is never read as structure; calls in an answer that was cut off, or inside the reasoning, are not run
+  - control tokens: text from users, tools, tool definitions, reasoning and tool-call arguments is tokenized as plain text inside the template text (`q4e_tokenize_ranges`); the prompts are still identical to llama.cpp's for the 5 test conversations
+  - JSON: only real JSON numbers are numbers (`+316...`, `007`, `1.` stay strings)
+  - chat tool: tool arguments go to the command through a file (no broken pipe, no deadlock), a failed command is reported to the model as an error, the 16-round limit leaves the conversation consistent, more than 32 calls or non-object arguments in a message are errors
+  - `q4e-gen` sizes its cache from the context again (7.40 GiB); it had lost that line in an edit
+- [x] 5.2 HTTP server `build/q4e-server MODEL [--host] [--port] [--ctx] [--limit] [--think] [--api-key] [--cors] [--coarse]` (`tools/q4e-server.c`, no dependencies, one request at a time, listens on 127.0.0.1:8080 by default):
+  - `GET /health`, `GET /v1/models`, `POST /v1/chat/completions` with messages, tools, `tool_choice` auto/none, stream (with `stream_options.include_usage`), max_tokens, temperature, top_p, top_k, min_p, presence_penalty, seed, stop, `reasoning_effort` / `enable_thinking`
+  - answers: content, `reasoning_content`, `tool_calls` with `finish_reason` tool_calls, usage with cached tokens, timings; errors in the OpenAI form
+  - the context is kept between requests: a request that continues the last answer evaluates only the new messages (checked: cached tokens equal the previous total, also across a tool round); any other request starts the context again
+  - a client that disconnects stops the generation; text is streamed in whole UTF-8 characters; tool call markup is never streamed as text
+  - tests: `make test-server MODEL=...` (37 checks over HTTP, all pass) and `tests/test-openai-client.py` with the official openai package 1.58.1 (models, chat, stream, tool round trip: all pass)
+  - not done: several requests at once, `tool_choice` required or a named function, JSON mode / response_format, logprobs, the older `/v1/completions` and embeddings endpoints, images; a conversation that is edited or branched re-evaluates from the start (about 22 tok/s)
+

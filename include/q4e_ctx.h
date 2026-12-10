@@ -29,6 +29,8 @@ void      q4e_ctx_set_tap(q4e_ctx * c, q4e_tap_fn fn, void * user_data);
 bool          q4e_eval(q4e_ctx * c, int32_t token);
 // appends n tokens, processed in chunks, and computes the logits after the last one; much faster than n calls of q4e_eval
 bool          q4e_eval_batch(q4e_ctx * c, const int32_t * tokens, int n);
+// forgets the sequence: the next token is the first one again
+void          q4e_ctx_reset(q4e_ctx * c);
 const float * q4e_logits(const q4e_ctx * c);
 int           q4e_n_vocab(const q4e_ctx * c);
 int           q4e_n_past(const q4e_ctx * c);

@@ -1311,6 +1311,21 @@ bool q4e_eval(q4e_ctx * c, int32_t token) {
     return q4e_eval_batch(c, &token, 1);
 }
 
+void q4e_ctx_reset(q4e_ctx * c) {
+    // the attention cache is overwritten as the new sequence grows; only the recurrent state carries over
+    for (int il = 0; il < c->n_layer; il++) {
+        layer_t * l = &c->layers[il];
+        if (l->gdn_state) {
+            memset(l->gdn_state, 0, sizeof(float) * (size_t) c->v_heads * (size_t) c->d_state * (size_t) c->d_state);
+            memset(l->conv_hist, 0, sizeof(float) * (size_t) (c->conv_k - 1) * (size_t) c->conv_ch);
+        }
+        if (l->ple_hist) {
+            memset(l->ple_hist, 0, sizeof(float) * (size_t) (c->ple_conv_k - 1) * (size_t) c->ple_ngram * (size_t) c->hc_dim);
+        }
+    }
+    c->n_past = 0;
+}
+
 const float * q4e_logits(const q4e_ctx * c) {
     return c->logits;
 }

@@ -1,0 +1,12 @@
+<|im_start|>system
+Reasoning effort is set to off.<|im_end|>
+<|im_start|>system
+You are a concise travel assistant. Answer in at most six sentences.<|im_end|>
+<|im_start|>user
+I am planning a three-day trip to Lisbon in May. What should I see on day one?<|im_end|>
+<|im_start|>assistant
+<think></think>Start in Alfama: walk up to the Castelo de São Jorge in the morning, have lunch near the Sé cathedral, and ride tram 28 in the afternoon.<|im_end|>
+<|im_start|>user
+Good. Now plan day two, but keep it cheap and add one museum.<|im_end|>
+<|im_start|>assistant
+<think></think>

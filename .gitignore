@@ -7,3 +7,6 @@ ref/runs/*
 *.q4e
 *.o
 .DS_Store
+!ref/runs/cases/
+ref/runs/cases/*
+!ref/runs/cases/*.txt

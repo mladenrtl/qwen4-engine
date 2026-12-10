@@ -1,0 +1,18 @@
+[
+ {
+  "role": "system",
+  "content": "You are terse."
+ },
+ {
+  "role": "user",
+  "content": "Hi there!"
+ },
+ {
+  "role": "assistant",
+  "content": "Hello. What do you need?"
+ },
+ {
+  "role": "user",
+  "content": "Tell me a joke about C pointers."
+ }
+]

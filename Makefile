@@ -31,13 +31,30 @@ GGML_LIB := ref/llama-build/bin
 $(BUILD)/test-%: tests/test-%.c $(BUILD)/libq4e.a
 	$(CC) $(CFLAGS) -I$(GGML_INC) -I../llama.cpp/include -o $@ $< $(BUILD)/libq4e.a -L$(GGML_LIB) -lllama -lggml-base -lm -Wl,-rpath,$(abspath $(GGML_LIB))
 
-test: $(BUILD)/test-quant $(BUILD)/test-kernels $(BUILD)/test-tokenizer
+test: $(BUILD)/test-quant $(BUILD)/test-kernels $(BUILD)/test-tokenizer $(BUILD)/test-chat
 	$(BUILD)/test-quant $(MODEL)
 	$(BUILD)/test-kernels $(firstword $(MODEL))
 	$(BUILD)/test-tokenizer $(firstword $(MODEL)) ../llama.cpp/README.md ../llama.cpp/models/ggml-vocab-qwen35.gguf.inp 2>/dev/null | tail -1
+	$(BUILD)/test-chat --parser
+	$(BUILD)/test-chat $(firstword $(MODEL)) --inject
+	@while read k t th; do \
+		tl=""; [ "$$t" = 1 ] && tl="tests/chat/$$k.tools.json"; tk=""; [ "$$th" = 1 ] && tk="--think"; \
+		$(BUILD)/test-chat $(firstword $(MODEL)) tests/chat/$$k.rendered.txt tests/chat/$$k.json $$tl $$tk || exit 1; \
+	done < tests/chat/cases.txt
 
 .PHONY: test
 
 # reference dump tool, linked against the llama.cpp build in ref/llama-build
 $(BUILD)/ref-dump: ref/dump.cpp | $(BUILD)
 	c++ -O2 -std=c++17 -I../llama.cpp/include -I$(GGML_INC) -o $@ $< -L$(GGML_LIB) -lllama -lggml -lggml-base -Wl,-rpath,$(abspath $(GGML_LIB))
+
+# renders a chat through llama.cpp's template engine, to make the expected files in tests/chat
+$(BUILD)/ref-render: ref/render.cpp | $(BUILD)
+	c++ -O1 -std=c++17 -I../llama.cpp/common -I../llama.cpp/include -I$(GGML_INC) -I../llama.cpp/vendor -I../llama.cpp/vendor/nlohmann -o $@ $< \
+		-L$(GGML_LIB) -lllama-common -lllama -lggml -lggml-base -Wl,-rpath,$(abspath $(GGML_LIB))
+
+# end-to-end test of the HTTP server; starts and stops it
+test-server: $(BUILD)/q4e-server
+	python3 tests/test-server.py $(firstword $(MODEL))
+
+.PHONY: test-server

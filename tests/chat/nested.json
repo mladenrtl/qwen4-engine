@@ -1,0 +1,38 @@
+[
+ {
+  "role": "developer",
+  "content": "Use tools when useful."
+ },
+ {
+  "role": "user",
+  "content": [
+   {
+    "type": "text",
+    "text": "Create an order for 2 apples "
+   },
+   {
+    "type": "text",
+    "text": "and 1 pear."
+   }
+  ]
+ },
+ {
+  "role": "assistant",
+  "content": "",
+  "tool_calls": [
+   {
+    "id": "x1",
+    "type": "function",
+    "function": {
+     "name": "create_order",
+     "arguments": "{\"items\": [{\"name\": \"apple\", \"qty\": 2}, {\"name\": \"pear\", \"qty\": 1}], \"express\": true, \"note\": null, \"discount\": 0.5}"
+    }
+   }
+  ]
+ },
+ {
+  "role": "tool",
+  "tool_call_id": "x1",
+  "content": "{\"order_id\": 991, \"status\": \"created\"}"
+ }
+]

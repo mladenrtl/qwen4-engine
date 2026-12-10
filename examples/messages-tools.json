@@ -1,0 +1,9 @@
+[
+  {"role": "user", "content": "What is the weather in Paris and in Belgrade right now? Also, what is 1234.5 times 678?"},
+  {"role": "assistant", "content": "", "tool_calls": [
+    {"id": "c1", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\": \"Paris\"}"}},
+    {"id": "c2", "type": "function", "function": {"name": "multiply", "arguments": "{\"a\": 1234.5, \"b\": 678}"}}
+  ]},
+  {"role": "tool", "tool_call_id": "c1", "content": "{\"city\": \"Paris\", \"temperature\": 7}"},
+  {"role": "tool", "tool_call_id": "c2", "content": "836991.0"}
+]

@@ -1,0 +1,10 @@
+<|im_start|>system
+Reasoning effort is set to high.<|im_end|>
+<|im_start|>user
+Is 221 prime?<|im_end|>
+<|im_start|>assistant
+<think>221 = 13 x 17.</think>No, 221 = 13 × 17.<|im_end|>
+<|im_start|>user
+And 223?<|im_end|>
+<|im_start|>assistant
+<think>

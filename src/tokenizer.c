@@ -420,19 +420,27 @@ static void tokenize_text(const q4e_tokenizer * t, const uint8_t * text, size_t 
 #undef ADD
 }
 
-int q4e_tokenize(const q4e_tokenizer * t, const char * text, size_t len, bool parse_special, int32_t * out, int max) {
+static int tokenize_impl(const q4e_tokenizer * t, const char * text, size_t len, bool parse_special, const size_t * plain, int n_plain, int32_t * out,
+                         int max) {
     const uint8_t * p  = (const uint8_t *) text;
     scratch         sc = { 0 };
     sink            s  = { out, max, 0 };
 
     // special tokens split the text first; the longest match at the leftmost position wins
     size_t start = 0;
+    int    ir    = 0;
     for (size_t i = 0; i < len;) {
-        int32_t found = -1;
+        while (ir < n_plain && i >= plain[2 * ir + 1]) {
+            ir++;
+        }
+        // inside a plain range, and for a match that would reach into one, only user-defined tokens count
+        const bool   in_plain = !parse_special || (ir < n_plain && i >= plain[2 * ir]);
+        const size_t limit    = ir < n_plain && i < plain[2 * ir] ? plain[2 * ir] : len;
+        int32_t      found    = -1;
         for (int k = 0; k < t->n_special; k++) {
             const int32_t id = t->special[k];
             const str     tk = t->tokens[id];
-            if (!parse_special && t->types[id] != TT_USER_DEFINED) {
+            if (t->types[id] != TT_USER_DEFINED && (in_plain || tk.len > limit - i)) {
                 continue;
             }
             if (tk.s[0] == p[i] && tk.len <= len - i && memcmp(tk.s, p + i, tk.len) == 0) {
@@ -461,6 +469,14 @@ int q4e_tokenize(const q4e_tokenizer * t, const char * text, size_t len, bool pa
     free(sc.offs);
     free(sc.flags);
     return s.n;
+}
+
+int q4e_tokenize(const q4e_tokenizer * t, const char * text, size_t len, bool parse_special, int32_t * out, int max) {
+    return tokenize_impl(t, text, len, parse_special, NULL, 0, out, max);
+}
+
+int q4e_tokenize_ranges(const q4e_tokenizer * t, const char * text, size_t len, const size_t * plain, int n_plain, int32_t * out, int max) {
+    return tokenize_impl(t, text, len, true, plain, n_plain, out, max);
 }
 
 int q4e_token_bytes(const q4e_tokenizer * t, int32_t id, char * buf, int cap) {

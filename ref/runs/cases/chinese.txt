@@ -1,0 +1,6 @@
+<|im_start|>system
+Reasoning effort is set to off.<|im_end|>
+<|im_start|>user
+请用中文简要介绍一下二分查找算法，并说明它的时间复杂度。<|im_end|>
+<|im_start|>assistant
+<think></think>

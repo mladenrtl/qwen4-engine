@@ -1,0 +1,15 @@
+[
+ {
+  "role": "user",
+  "content": "Is 221 prime?"
+ },
+ {
+  "role": "assistant",
+  "reasoning_content": "221 = 13 x 17.",
+  "content": "No, 221 = 13 × 17."
+ },
+ {
+  "role": "user",
+  "content": "And 223?"
+ }
+]

@@ -1,0 +1,46 @@
+<|im_start|>system
+Reasoning effort is set to off.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "create_order", "description": "Creates an order. Supports “quotes” and ünïcödé.", "parameters": {"type": "object", "properties": {"items": {"type": "array", "items": {"type": "object", "properties": {"name": {"type": "string"}, "qty": {"type": "integer"}}}}, "express": {"type": "boolean"}, "note": {"type": ["string", "null"]}, "discount": {"type": "number"}}, "required": ["items"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>system
+Use tools when useful.<|im_end|>
+<|im_start|>user
+Create an order for 2 apples and 1 pear.<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=create_order>
+<parameter=items>
+[{"name": "apple", "qty": 2}, {"name": "pear", "qty": 1}]
+</parameter>
+<parameter=express>
+true
+</parameter>
+<parameter=note>
+null
+</parameter>
+<parameter=discount>
+0.5
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+{"order_id": 991, "status": "created"}
+<|im_end|>
+<|im_start|>assistant
+<think></think>

@@ -1,5 +1,6 @@
 // reference dumps from llama.cpp: runs a prompt one token at a time and writes named graph tensors of chosen tokens
-// usage: dump MODEL.gguf OUT.bin (-p TEXT | -f FILE) [-ngl N] [-t TOKENS] [-n NAMES] [-o NAMES] [-c N_CTX]
+// usage: dump MODEL.gguf OUT.bin (-p TEXT | -f FILE | -i TOKENS) [-ngl N] [-t TOKENS] [-n NAMES] [-o NAMES] [-c N_CTX]
+//   -i  token ids as int32 in a file, instead of text; -t "from:P:N" is every Nth position from P
 //   -t  token positions to dump, comma separated, negative counts from the end (default: -1); "every:N" is every Nth position
 //   -n  extra tensor names (without the "-layer" suffix), comma separated
 //   -o  dump only these tensor names
@@ -109,7 +110,7 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "usage: %s MODEL.gguf OUT.bin (-p TEXT | -f FILE) [-ngl N] [-t TOKENS] [-n NAMES] [-c N_CTX]\n", argv[0]);
         return 1;
     }
-    std::string prompt, tokens_arg = "-1";
+    std::string prompt, ids_path, tokens_arg = "-1";
     int         ngl = 0, n_ctx = 4096;
     dump_state  st;
     for (const char * n : DEFAULT_NAMES) {
@@ -124,6 +125,8 @@ int main(int argc, char ** argv) {
             std::stringstream ss;
             ss << f.rdbuf();
             prompt = ss.str();
+        } else if (a == "-i") {
+            ids_path = v;
         } else if (a == "-ngl") {
             ngl = atoi(v.c_str());
         } else if (a == "-t") {
@@ -158,15 +161,32 @@ int main(int argc, char ** argv) {
     const llama_vocab * vocab = llama_model_get_vocab(model);
 
     std::vector<llama_token> tokens(prompt.size() + 16);
-    int32_t n = llama_tokenize(vocab, prompt.c_str(), (int32_t) prompt.size(), tokens.data(), (int32_t) tokens.size(), true, true);
+    int32_t n = 0;
+    if (!ids_path.empty()) {
+        std::ifstream f(ids_path, std::ios::binary);
+        std::string   raw((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        n = (int32_t) (raw.size() / sizeof(llama_token));
+        tokens.resize(n);
+        memcpy(tokens.data(), raw.data(), (size_t) n * sizeof(llama_token));
+    } else {
+        n = llama_tokenize(vocab, prompt.c_str(), (int32_t) prompt.size(), tokens.data(), (int32_t) tokens.size(), true, true);
+    }
     if (n <= 0) {
-        fprintf(stderr, "tokenize failed\n");
+        fprintf(stderr, "no tokens\n");
         return 1;
     }
     tokens.resize(n);
 
     std::set<int32_t> dump_pos;
     for (const auto & s : split_csv(tokens_arg)) {
+        if (s.rfind("from:", 0) == 0) {
+            int32_t from = 0, step = 1;
+            sscanf(s.c_str(), "from:%d:%d", &from, &step);
+            for (int32_t p = from; step > 0 && p < n; p += step) {
+                dump_pos.insert(p);
+            }
+            continue;
+        }
         if (s.rfind("every:", 0) == 0) {
             const int32_t step = atoi(s.c_str() + 6);
             for (int32_t p = step - 1; step > 0 && p < n; p += step) {

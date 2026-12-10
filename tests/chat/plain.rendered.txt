@@ -1,0 +1,12 @@
+<|im_start|>system
+Reasoning effort is set to off.<|im_end|>
+<|im_start|>system
+You are terse.<|im_end|>
+<|im_start|>user
+Hi there!<|im_end|>
+<|im_start|>assistant
+<think></think>Hello. What do you need?<|im_end|>
+<|im_start|>user
+Tell me a joke about C pointers.<|im_end|>
+<|im_start|>assistant
+<think></think>

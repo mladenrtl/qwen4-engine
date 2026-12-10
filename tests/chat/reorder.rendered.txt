@@ -1,0 +1,52 @@
+<|im_start|>system
+Reasoning effort is set to off.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "get_weather", "description": "Get the current weather for a city.", "parameters": {"type": "object", "properties": {"city": {"type": "string", "description": "City name"}, "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]}}, "required": ["city"]}}}
+{"type": "function", "function": {"name": "multiply", "description": "Multiply two numbers exactly.", "parameters": {"type": "object", "properties": {"a": {"type": "number"}, "b": {"type": "number"}}, "required": ["a", "b"]}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+Weather in Paris and Oslo?<|im_end|>
+<|im_start|>assistant
+<think></think>Let me check.<tool_call>
+<function=get_weather>
+<parameter=city>
+Paris
+</parameter>
+<parameter=unit>
+celsius
+</parameter>
+</function>
+</tool_call><tool_call>
+<function=get_weather>
+<parameter=city>
+Oslo
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+Paris: 7, rain
+<|im_end|>
+<|im_start|>tool
+Oslo: -5, snow
+<|im_end|>
+<|im_start|>assistant
+<think></think>Paris is 7°C with rain, Oslo is -5°C with snow.<|im_end|>
+<|im_start|>user
+Hvala! A u Beogradu? Šta kaže prognoza za sutra — 明天呢？<|im_end|>
+<|im_start|>assistant
+<think></think>

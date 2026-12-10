@@ -1,7 +1,10 @@
 // evaluates the prompt tokens of a reference dump, then generates greedily; prints the text and the timings
-// usage: q4e-gen MODEL.gguf DUMP.bin [n_predict=200] [--coarse] [--trace FILE] [--limit GIB] [--replay]
+// usage: q4e-gen MODEL.gguf PROMPT [n_predict=200] [--coarse] [--trace FILE] [--limit GIB] [--replay] [--save-tokens FILE]
+// PROMPT is a reference dump (its tokens are the prompt) or a text file with the full prompt, control tokens included
+// --save-tokens writes the prompt and the generated tokens as int32, for ref-dump -i
 // --replay: afterwards feeds the generated tokens again on a new context, in chunks of 1, 2, 4 and 8, to time chunked evaluation
 #include "q4e_ctx.h"
+#include "q4e_tokenizer.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -52,11 +55,14 @@ int main(int argc, char ** argv) {
     q4e_ctx_params cp = q4e_ctx_params_default();
     int            n_predict = 200;
     bool           replay = false;
+    const char *   save_path = NULL;
     for (int i = 3; i < argc; i++) {
         if (strcmp(argv[i], "--replay") == 0) {
             replay = true;
         } else if (strcmp(argv[i], "--coarse") == 0) {
             cp.fine = false;
+        } else if (strcmp(argv[i], "--save-tokens") == 0 && i + 1 < argc) {
+            save_path = argv[++i];
         } else if (strcmp(argv[i], "--trace") == 0 && i + 1 < argc) {
             mp.trace_path = argv[++i];
         } else if (strcmp(argv[i], "--limit") == 0 && i + 1 < argc) {
@@ -66,16 +72,33 @@ int main(int argc, char ** argv) {
         }
     }
 
-    FILE *  f = fopen(argv[2], "rb");
-    char    magic[4];
-    int32_t n_prompt = 0;
-    if (!f || fread(magic, 1, 4, f) != 4 || memcmp(magic, "Q4D1", 4) != 0 || fread(&n_prompt, 4, 1, f) != 1 || n_prompt <= 0) {
-        fprintf(stderr, "%s is not a dump\n", argv[2]);
+    // a dump starts with its magic; anything else is prompt text, tokenized after the model is open
+    FILE *    f = fopen(argv[2], "rb");
+    char      magic[4] = { 0 };
+    int32_t   n_prompt = 0;
+    int32_t * prompt   = NULL;
+    char *    text     = NULL;
+    long      text_len = 0;
+    if (!f) {
+        fprintf(stderr, "cannot open %s\n", argv[2]);
         return 1;
     }
-    int32_t * prompt = malloc(sizeof(int32_t) * (size_t) n_prompt);
-    if (fread(prompt, 4, (size_t) n_prompt, f) != (size_t) n_prompt) {
-        return 1;
+    if (fread(magic, 1, 4, f) == 4 && memcmp(magic, "Q4D1", 4) == 0) {
+        if (fread(&n_prompt, 4, 1, f) != 1 || n_prompt <= 0) {
+            return 1;
+        }
+        prompt = malloc(sizeof(int32_t) * (size_t) n_prompt);
+        if (fread(prompt, 4, (size_t) n_prompt, f) != (size_t) n_prompt) {
+            return 1;
+        }
+    } else {
+        fseek(f, 0, SEEK_END);
+        text_len = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        text = malloc((size_t) text_len + 1);
+        if (fread(text, 1, (size_t) text_len, f) != (size_t) text_len) {
+            return 1;
+        }
     }
     fclose(f);
 
@@ -86,6 +109,16 @@ int main(int argc, char ** argv) {
     if (!c) {
         fprintf(stderr, "%s\n", err);
         return 1;
+    }
+    if (text) {
+        q4e_tokenizer * tok = q4e_tokenizer_create(m->gguf, err, sizeof(err));
+        n_prompt = tok ? q4e_tokenize(tok, text, (size_t) text_len, true, NULL, 0) : 0;
+        prompt   = malloc(sizeof(int32_t) * (size_t) (n_prompt > 0 ? n_prompt : 1));
+        if (n_prompt <= 0 || q4e_tokenize(tok, text, (size_t) text_len, true, prompt, n_prompt) != n_prompt) {
+            fprintf(stderr, "cannot tokenize %s\n", argv[2]);
+            return 1;
+        }
+        q4e_tokenizer_free(tok);
     }
 
     const q4e_kv * kv_tok = q4e_gguf_find_kv(m->gguf, "tokenizer.ggml.tokens");
@@ -145,6 +178,15 @@ int main(int argc, char ** argv) {
     }
     printf("inputs: %s; cache %.2f GiB; peak resident %.2f GiB\n", cp.fine ? "15 bit" : "8 bit", q4e_cache_bytes(m->cache) / 1073741824.0,
            ru.ru_maxrss / 1073741824.0);
+    if (save_path) {
+        FILE * out = fopen(save_path, "wb");
+        if (!out || fwrite(prompt, 4, (size_t) n_prompt, out) != (size_t) n_prompt ||
+            fwrite(gen, 4, (size_t) (n_gen < 4096 ? n_gen : 4096), out) != (size_t) (n_gen < 4096 ? n_gen : 4096)) {
+            fprintf(stderr, "cannot write %s\n", save_path);
+            return 1;
+        }
+        fclose(out);
+    }
     q4e_ctx_free(c);
     // the same tokens again in chunks: the logits are computed once per chunk, so add the output head time for a fair comparison
     static const int sizes[] = { 1, 2, 4, 8 };

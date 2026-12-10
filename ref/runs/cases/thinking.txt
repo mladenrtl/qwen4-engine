@@ -1,0 +1,6 @@
+<|im_start|>system
+Reasoning effort is set to high.<|im_end|>
+<|im_start|>user
+A train leaves at 14:20 and arrives at 17:05. It stops for 12 minutes on the way. How long is it actually moving? Explain briefly.<|im_end|>
+<|im_start|>assistant
+<think>

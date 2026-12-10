@@ -1,0 +1,48 @@
+[
+ {
+  "role": "user",
+  "content": "Weather in Paris and Oslo?"
+ },
+ {
+  "role": "assistant",
+  "content": "Let me check.",
+  "tool_calls": [
+   {
+    "id": "a",
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "arguments": "{\"city\": \"Paris\", \"unit\": \"celsius\"}"
+    }
+   },
+   {
+    "id": "b",
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "arguments": {
+      "city": "Oslo"
+     }
+    }
+   }
+  ]
+ },
+ {
+  "role": "tool",
+  "tool_call_id": "b",
+  "content": "Oslo: -5, snow"
+ },
+ {
+  "role": "tool",
+  "tool_call_id": "a",
+  "content": "Paris: 7, rain"
+ },
+ {
+  "role": "assistant",
+  "content": "Paris is 7°C with rain, Oslo is -5°C with snow."
+ },
+ {
+  "role": "user",
+  "content": "Hvala! A u Beogradu? Šta kaže prognoza za sutra — 明天呢？"
+ }
+]

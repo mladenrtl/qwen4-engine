@@ -1,0 +1,43 @@
+[
+ {
+  "type": "function",
+  "function": {
+   "name": "create_order",
+   "description": "Creates an order. Supports “quotes” and ünïcödé.",
+   "parameters": {
+    "type": "object",
+    "properties": {
+     "items": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {
+        "name": {
+         "type": "string"
+        },
+        "qty": {
+         "type": "integer"
+        }
+       }
+      }
+     },
+     "express": {
+      "type": "boolean"
+     },
+     "note": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "discount": {
+      "type": "number"
+     }
+    },
+    "required": [
+     "items"
+    ]
+   }
+  }
+ }
+]
