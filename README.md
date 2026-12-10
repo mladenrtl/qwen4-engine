@@ -85,7 +85,19 @@ The first pi session reads pi's system prompt and tools (about 6,000 tokens), wh
 | 10 GB (default) | 7.4 GiB | 22.8 tok/s | 18.2 tok/s | 9.9 GiB |
 | `--limit 5` | 2.4 GiB | 15.1 tok/s | 11.3 tok/s | 4.9 GiB |
 
-A demo: `examples/unicorn-game.html` is a small browser game that pi wrote on its own, running on this engine and this server.
+### On a 16 GB Mac
+
+Measured on an M4 MacBook Air with 16 GB, same prompt, greedy sampling, 150 generated tokens:
+
+| Setting | Generation | Expert cache hits |
+|---|---|---|
+| `--limit 7` | 11.2–11.6 tok/s | 83.8% |
+| `--limit 8` | 12.6 tok/s | 87.5% |
+| `--limit 9` | 13.2–14.4 tok/s (three runs) | 90.3% |
+| `--limit 9.5` | 11.2 tok/s | 91.4% |
+| `--limit 10` | 10.9 tok/s, cache could not be pinned | 92.3% |
+
+Use `--limit 9` on a 16 GB Mac. Above it the hit rate still rises, but macOS is left too little memory and speed drops; at 10 GB the expert cache can no longer be locked in memory.
 
 ## Longer context
 
