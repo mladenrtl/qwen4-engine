@@ -1,0 +1,88 @@
+# qwen4-engine
+
+Runs **Qwen4-35B-A3B** on a MacBook in **under 10 GB of memory**, in plain C with no dependencies.
+
+The model is 32 GB on disk. Only about 3B parameters are active per token, so the engine keeps the dense weights in RAM and reads the 8 experts each token needs from the SSD, through a cache that catches about 94% of them.
+
+| On an M3 Pro, 36 GB | qwen4-engine | llama.cpp |
+|---|---|---|
+| Generation | 18–20 tok/s | 12.3 tok/s |
+| Prompt | 22–25 tok/s | 9.7 tok/s (25-token prompt) |
+| Memory | 9.9 GiB | 17.6 GB |
+
+## Build
+
+```sh
+make
+```
+
+You need Apple clang and an Apple Silicon Mac. The tools take the first file of the split GGUF and find the second next to it:
+
+```sh
+M=~/.unsloth/studio/models/Qwen4-35B-A3B-GGUF/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf
+```
+
+## Chat in the terminal
+
+```sh
+./build/q4e-chat $M                          # type a message per line, empty line to quit
+./build/q4e-chat $M -p "Explain B-trees"     # one answer, then exit
+./build/q4e-chat $M --think -p "..."         # with reasoning
+```
+
+Other options include `-s SYSTEM`, `-n MAX_TOKENS`, `--greedy`, `--ctx N` and `--tools examples/tools.json --tool-cmd examples/tool.sh` (tool calling).
+
+## OpenAI-compatible server
+
+```sh
+./build/q4e-server $M --port 18081 --ctx 32768
+```
+
+It serves `GET /health`, `GET /v1/models` and `POST /v1/chat/completions` with streaming and tool calls. The default port is 8080.
+
+```sh
+curl -s localhost:18081/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"Hi!"}]}'
+```
+
+It handles one request at a time. A request that continues the previous conversation reuses its context, and any other request starts over. Add `--api-key KEY` to require a key.
+
+## Pi agent
+
+Start the server as above, then add a provider to `~/.pi/agent/models.json` (the server ignores the model name, and checks the key only when started with `--api-key`):
+
+```json
+"llama-cpp": {
+  "baseUrl": "http://localhost:18081/v1",
+  "api": "openai-completions",
+  "apiKey": "none",
+  "models": [{ "id": "qwen4", "contextWindow": 32768 }]
+}
+```
+
+```sh
+pi --provider llama-cpp --model qwen4 --thinking off
+```
+
+The first request of each pi session reads about 4,200 tokens of system prompt and tools, which takes about 3.5 minutes. After that, each turn only reads the new messages.
+
+## Longer context
+
+The attention cache takes room from the expert cache (24 KB per token of `--ctx`), so a larger context means more SSD reads:
+
+| Context | Expert cache | Speed |
+|---|---|---|
+| default (4096) | 7.4 GiB | 18–20 tok/s |
+| `--ctx 32768` | 6.7 GiB | not measured |
+| `--ctx 65536` | 6.0 GiB | not measured |
+| `--ctx 131072` | 4.5 GiB | about 15 tok/s |
+| `--ctx 131072 --limit 13` | 7.5 GiB | 23 tok/s prompt, 16 tok/s generation, but 13 GB of memory |
+
+## Tests
+
+```sh
+make test MODEL="$M ${M/00001-of/00002-of}"   # kernels, tokenizer, chat format
+make test-server MODEL=$M                     # server over HTTP
+```
+
+`TASKS.md` holds the design decisions and every measurement.
