@@ -121,6 +121,32 @@ static bool respond_error(const server * s, int fd, int status, const char * rea
     return ok;
 }
 
+// the start of a streamed reply; sent before the prompt is evaluated, so clients that time out
+// waiting for headers (the OpenAI SDKs) see the request as started
+static bool send_stream_headers(const server * s, int fd) {
+    q4e_buf h = { 0 };
+    q4e_buf_str(&h, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n");
+    cors_headers(s, &h);
+    q4e_buf_str(&h, "\r\n");
+    const bool ok = send_all(fd, h.s, h.n);
+    q4e_buf_free(&h);
+    return ok;
+}
+
+// an error after the stream has started, as an event the OpenAI SDKs raise as an error
+static void stream_error(int fd, const char * type, const char * code, const char * message) {
+    q4e_buf b = { 0 };
+    q4e_buf_str(&b, "data: {\"error\":{\"message\":");
+    q4e_buf_json_str(&b, message, strlen(message));
+    q4e_buf_str(&b, ",\"type\":");
+    q4e_buf_json_str(&b, type, strlen(type));
+    q4e_buf_str(&b, ",\"code\":");
+    q4e_buf_json_str(&b, code, strlen(code));
+    q4e_buf_str(&b, "}}\n\n");
+    send_all(fd, b.s, b.n);
+    q4e_buf_free(&b);
+}
+
 // the length of the longest prefix of s[0..n) that does not end inside a UTF-8 character
 static size_t utf8_whole(const char * s, size_t n) {
     size_t i = n;
@@ -449,6 +475,12 @@ static void chat_completions(server * s, int fd, const char * body, size_t body_
     }
     fprintf(stderr, "request: %d messages, %d tools, prompt %d tokens (%d reused, %d to evaluate)\n", messages->n,
             tools && tools->type == Q4E_J_ARR ? tools->n : 0, n_prompt, n_cached, todo.n);
+    if (stream && !send_stream_headers(s, fd)) {
+        // the client is gone already; the context is unchanged
+        q4e_tokens_free(&todo);
+        q4e_json_free(req);
+        return;
+    }
     const double t0 = now_s();
     memcpy(s->hist + q4e_n_past(s->c), todo.ids, sizeof(int32_t) * (size_t) todo.n);
     // evaluated in slices, so a long prompt reports progress and stops when the client leaves
@@ -457,17 +489,25 @@ static void chat_completions(server * s, int fd, const char * body, size_t body_
         if (!q4e_eval_batch(s->c, todo.ids + done, n)) {
             // a failed evaluation leaves the context unknown
             q4e_ctx_reset(s->c);
-            respond_error(s, fd, 500, "Internal Server Error", "server_error", "eval_failed", "the model could not evaluate the prompt");
+            if (stream) {
+                stream_error(fd, "server_error", "eval_failed", "the model could not evaluate the prompt");
+            } else {
+                respond_error(s, fd, 500, "Internal Server Error", "server_error", "eval_failed", "the model could not evaluate the prompt");
+            }
             q4e_tokens_free(&todo);
             q4e_json_free(req);
             return;
         }
         done += n;
-        if (done < todo.n && (quit || client_gone(fd))) {
+        // an SSE comment keeps the connection busy while the prompt is read; clients ignore it
+        const bool gone = stream ? !send_all(fd, ": keepalive\n\n", 13) || client_gone(fd) : client_gone(fd);
+        if (done < todo.n && (quit || gone)) {
             // the context now holds part of a prompt; the next request starts again
             q4e_ctx_reset(s->c);
             fprintf(stderr, "prompt stopped at %d/%d tokens: %s\n", done, todo.n, quit ? "server stopping" : "client left");
-            if (quit) {
+            if (quit && stream) {
+                stream_error(fd, "server_error", "shutting_down", "the server is stopping");
+            } else if (quit) {
                 respond_error(s, fd, 503, "Service Unavailable", "server_error", "shutting_down", "the server is stopping");
             }
             q4e_tokens_free(&todo);
@@ -492,12 +532,7 @@ static void chat_completions(server * s, int fd, const char * body, size_t body_
     reply r = { s, fd, stream, true, { 0 }, (long) time(NULL) };
     snprintf(r.id, sizeof(r.id), "chatcmpl-%lx%04llx", r.created, (unsigned long long) (s->n_requests & 0xFFFF));
     if (stream) {
-        q4e_buf h = { 0 };
-        q4e_buf_str(&h, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n");
-        cors_headers(s, &h);
-        q4e_buf_str(&h, "\r\n");
-        r.alive = send_all(fd, h.s, h.n);
-        q4e_buf_free(&h);
+        // the headers went out before the prompt was evaluated
         send_chunk(&r, "{\"role\":\"assistant\",\"content\":\"\"}", NULL);
     }
 
