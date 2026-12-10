@@ -16,7 +16,9 @@
 #define MAX_PLE     32
 #define MAX_USED    16
 #define MAX_COLS    8192
-#define MAX_BATCH   32   // tokens per chunk
+#ifndef MAX_BATCH
+#define MAX_BATCH 32 // tokens per chunk of a prompt
+#endif
 #define BIG         16384
 #define SMALL       256
 
@@ -670,6 +672,7 @@ typedef struct {
     const int *             start;  // the pairs of expert u are start[u] .. start[u + 1]
     const int16_t *         pair_t; // token of a pair
     const int16_t *         pair_k; // its place among the experts of the token
+    const int *             order;  // task i computes expert order[i]
 } moe_ctx;
 
 static void swiglu(float * gate, const float * up, int n) {
@@ -685,7 +688,8 @@ static void moe_task(void * vctx, int begin, int end, int thread) {
     expert_scratch *        s  = &c->ex[thread];
     const q4e_cache_layer * l  = m->info;
     const int               ne = c->n_embd, nf = c->n_ff;
-    for (int u = begin; u < end; u++) {
+    for (int i = begin; i < end; i++) {
+        const int       u  = m->order[i];
         const int       n  = m->start[u + 1] - m->start[u];
         const uint8_t * wg = m->slots[u] + l->slot_off[0], * wu = m->slots[u] + l->slot_off[1], * wd = m->slots[u] + l->slot_off[2];
         const float *   px[MAX_BATCH];
@@ -797,35 +801,36 @@ static bool layer_ffn(q4e_ctx * c, layer_t * l, int T, int il) {
         }
     }
 
+    // the cached experts and the shared expert are computed while the missing experts are read
     const uint8_t * slots[256];
-    const uint64_t  t_get  = tnow(), wait0 = q4e_cache_get_stats(c->m->cache).read_ns;
-    if (!q4e_cache_get(c->m->cache, il, uid, n_u, slots)) {
+    bool            fresh[256];
+    if (!q4e_cache_start(c->m->cache, il, uid, n_u, slots, fresh)) {
         return false;
     }
-    const uint64_t t_comp = tnow(), wait = q4e_cache_get_stats(c->m->cache).read_ns - wait0;
-    c->prof.expert_wait += wait;
-    c->prof.router += (t_get - t_ffn) + (t_comp - t_get - (wait < t_comp - t_get ? wait : t_comp - t_get));
+    int order[256], n_hit = 0;
+    for (int u = 0; u < n_u; u++) {
+        if (!fresh[u]) {
+            order[n_hit++] = u;
+        }
+    }
+    for (int u = 0, k = n_hit; u < n_u; u++) {
+        if (fresh[u]) {
+            order[k++] = u;
+        }
+    }
+    const uint64_t t_comp = tnow();
+    c->prof.router += t_comp - t_ffn;
     if (!c->params.exact) {
         for (int t = 0; t < T; t++) {
             q4e_xq_set(&c->xq[t], c->mixed + (size_t) t * ne, ne);
         }
     }
-    moe_ctx m = { c, q4e_cache_layer_info(c->m->cache, il), slots, start, pair_t, pair_k };
-    q4e_pool_run(c->pool, n_u, 1, moe_task, &m);
-
-    for (int t = 0; t < T; t++) {
-        float * out = c->blk + (size_t) t * ne;
-        memset(out, 0, sizeof(float) * (size_t) ne);
-        for (int k = 0; k < nu; k++) {
-            axpy(out, w[t][k], c->exy + ((size_t) t * nu + k) * ne, ne);
-        }
-    }
-    tap(c, "ffn_moe_out", il, c->blk, ne);
-
+    moe_ctx m = { c, q4e_cache_layer_info(c->m->cache, il), slots, start, pair_t, pair_k, order };
+    q4e_pool_run(c->pool, n_hit, 1, moe_task, &m);
     const uint64_t t_sh = tnow();
     c->prof.expert_compute += t_sh - t_comp;
 
-    // shared expert with its own gate, one value per token
+    // shared expert with its own gate, one value per token, kept in c->big2 until the routed experts are summed
     mvb(c, &l->sh_gate, c->mixed, (size_t) ne, c->big, BIG, T);
     mvb(c, &l->sh_up, c->mixed, (size_t) ne, c->big2, BIG, T);
     for (int t = 0; t < T; t++) {
@@ -841,10 +846,39 @@ static bool layer_ffn(q4e_ctx * c, layer_t * l, int T, int il) {
         if (t == 0) {
             tap(c, "ffn_shexp_gated", il, sh, ne);
         }
-        axpy(c->blk + (size_t) t * ne, 1.0f, sh, ne);
+    }
+    const uint64_t t_wait = tnow();
+    c->prof.shared += t_wait - t_sh;
+
+    if (!q4e_cache_finish(c->m->cache)) {
+        return false;
+    }
+    const uint64_t t_rest = tnow();
+    c->prof.expert_wait += t_rest - t_wait;
+    if (n_hit < n_u) {
+        // the shared expert used c->xq for its own inputs
+        if (!c->params.exact) {
+            for (int t = 0; t < T; t++) {
+                q4e_xq_set(&c->xq[t], c->mixed + (size_t) t * ne, ne);
+            }
+        }
+        m.order = order + n_hit;
+        q4e_pool_run(c->pool, n_u - n_hit, 1, moe_task, &m);
+    }
+
+    for (int t = 0; t < T; t++) {
+        float * out = c->blk + (size_t) t * ne;
+        memset(out, 0, sizeof(float) * (size_t) ne);
+        for (int k = 0; k < nu; k++) {
+            axpy(out, w[t][k], c->exy + ((size_t) t * nu + k) * ne, ne);
+        }
+    }
+    tap(c, "ffn_moe_out", il, c->blk, ne);
+    for (int t = 0; t < T; t++) {
+        axpy(c->blk + (size_t) t * ne, 1.0f, c->big2 + (size_t) t * BIG, ne);
     }
     tap(c, "ffn_out", il, c->blk, ne);
-    c->prof.shared += tnow() - t_sh;
+    c->prof.expert_compute += tnow() - t_rest;
     return true;
 }
 

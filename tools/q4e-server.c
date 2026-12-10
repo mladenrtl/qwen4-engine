@@ -37,7 +37,7 @@
 #define SNAP_GAP     512  // fewest tokens between two snapshots of one prompt
 #define SNAP_EVERY   2048 // a snapshot at least this often inside one long message
 #define MAX_SNAPS    256
-#define SNAPS_PER_REQUEST 3 // the first message starts of a prompt are the ones other requests share
+#define SNAPS_PER_REQUEST 3 // early save points per prompt, plus the start of its final message, which is always saved
 
 typedef struct {
     char *    path;
@@ -728,17 +728,31 @@ static void chat_completions(server * s, int fd, const char * body, size_t body_
     // where a message starts, to save the state there for later requests with the same beginning
     // snapshots only of a prompt rendered whole: the tail of a continued conversation, rendered from the answer as it was
     // generated, is a beginning no new request repeats
-    int last_snap = n_cached, n_saved = 0;
-    for (int done = 0; done < todo.n;) {
-        int        n    = todo.n - done < PROMPT_SLICE ? todo.n - done : PROMPT_SLICE;
-        bool       at   = false;
-        const bool save = s->snap_max && whole && n_saved < SNAPS_PER_REQUEST;
-        for (int k = done + 1; save && k < done + n; k++) {
-            if (todo.ids[k] == s->im_start && n_cached + k - last_snap >= SNAP_GAP) {
-                n  = k - done;
-                at = true;
+    // the save points are chosen up front: the start of the final message (the end of what a new conversation with
+    // the same beginning repeats) always, and before it the first few message starts or SNAP_EVERY points
+    int cut[SNAPS_PER_REQUEST + 1], n_cut = 0, ci = 0;
+    if (s->snap_max && whole) {
+        // the last message start is the header of the answer to generate; the one before it starts the final message
+        int last = 0, seen = 0;
+        for (int k = todo.n - 1; k >= SNAP_GAP; k--) {
+            if (todo.ids[k] == s->im_start && ++seen == 2) {
+                last = k;
                 break;
             }
+        }
+        for (int k = 1, prev = 0; last && k <= last - SNAP_GAP && n_cut < SNAPS_PER_REQUEST; k++) {
+            if ((todo.ids[k] == s->im_start && k - prev >= SNAP_GAP) || k - prev >= SNAP_EVERY) {
+                cut[n_cut++] = prev = k;
+            }
+        }
+        if (last) {
+            cut[n_cut++] = last;
+        }
+    }
+    for (int done = 0; done < todo.n;) {
+        int n = todo.n - done < PROMPT_SLICE ? todo.n - done : PROMPT_SLICE;
+        if (ci < n_cut && cut[ci] - done < n) {
+            n = cut[ci] - done;
         }
         if (!q4e_eval_batch(s->c, todo.ids + done, n)) {
             // a failed evaluation leaves the context unknown
@@ -768,11 +782,9 @@ static void chat_completions(server * s, int fd, const char * body, size_t body_
             q4e_json_free(req);
             return;
         }
-        const int pos = n_cached + done;
-        if (save && done < todo.n && (at || pos - last_snap >= SNAP_EVERY)) {
+        if (ci < n_cut && done == cut[ci]) {
             snap_save(s);
-            last_snap = pos;
-            n_saved++;
+            ci++;
         }
         if (todo.n > PROMPT_SLICE) {
             const double dt = now_s() - t0, rate = done / (dt > 1e-9 ? dt : 1e-9);

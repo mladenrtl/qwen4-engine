@@ -66,6 +66,7 @@ struct q4e_cache {
     uint64_t        generation;
     int             n_active;
     bool            stop;
+    int             pend_layer; // layer of the request whose reads are running, -1 if none
 };
 
 static uint64_t now_ns(void) {
@@ -125,23 +126,30 @@ static void * worker(void * arg) {
     return NULL;
 }
 
-// reads all queued jobs; returns after every worker is idle again, so the job list can be reused
-static bool flush_jobs(q4e_cache * c) {
+// starts the queued jobs on the read workers; without workers they are read in wait_jobs
+static void start_jobs(q4e_cache * c) {
     if (c->n_jobs == 0) {
-        return true;
+        return;
     }
-    uint64_t t0 = now_ns();
     atomic_store(&c->io_error, false);
     atomic_store(&c->next_job, 0);
-    bool wake = c->n_threads > 0;
-    if (wake) {
+    if (c->n_threads > 0) {
         pthread_mutex_lock(&c->mutex);
         c->generation++;
         pthread_cond_broadcast(&c->cond_work);
         pthread_mutex_unlock(&c->mutex);
     }
+}
+
+// reads along with the workers until every job is done; returns after every worker is idle again, so the job list
+// can be reused; read_ns counts only the time spent here, the reads that ran during other work are free
+static bool wait_jobs(q4e_cache * c) {
+    if (c->n_jobs == 0) {
+        return true;
+    }
+    uint64_t t0 = now_ns();
     run_jobs(c);
-    // all jobs are taken; a worker that wakes late must find none until the next flush
+    // all jobs are taken; a worker that wakes late must find none until the next start
     atomic_store(&c->next_job, 1 << 30);
     if (c->n_threads > 0) {
         pthread_mutex_lock(&c->mutex);
@@ -186,6 +194,7 @@ q4e_cache * q4e_cache_create(const q4e_cache_layer * layers, int n_layers, size_
     pthread_mutex_init(&c->mutex, NULL);
     pthread_cond_init(&c->cond_work, NULL);
     pthread_cond_init(&c->cond_done, NULL);
+    c->pend_layer = -1;
     c->n_layers   = n_layers;
     c->layers     = malloc(sizeof(*layers) * (size_t) n_layers);
     c->layer_pool = malloc(sizeof(int) * (size_t) n_layers);
@@ -306,6 +315,7 @@ void q4e_cache_free(q4e_cache * c) {
     if (!c) {
         return;
     }
+    q4e_cache_finish(c);
     pthread_mutex_lock(&c->mutex);
     c->stop = true;
     pthread_cond_broadcast(&c->cond_work);
@@ -338,8 +348,20 @@ void q4e_cache_free(q4e_cache * c) {
     free(c);
 }
 
-bool q4e_cache_get(q4e_cache * c, int layer, const int32_t * ids, int n, const uint8_t ** out) {
-    if (layer < 0 || layer >= c->n_layers) {
+// the slots of a failed request may hold partial data
+static void drop_jobs(q4e_cache * c, int layer) {
+    pool_t *  pool = &c->pools[c->layer_pool[layer]];
+    int32_t * map  = c->map[layer];
+    for (int i = 0; i < c->n_jobs; i += Q4E_EXPERT_PARTS) {
+        int32_t s = map[c->jobs[i].expert];
+        map[c->jobs[i].expert] = -1;
+        pool->slots[s] = (slot_t) { -1, -1, 0, 0 };
+    }
+    c->n_jobs = 0;
+}
+
+bool q4e_cache_start(q4e_cache * c, int layer, const int32_t * ids, int n, const uint8_t ** out, bool * fresh) {
+    if (layer < 0 || layer >= c->n_layers || c->pend_layer >= 0) {
         return false;
     }
     const q4e_cache_layer * l    = &c->layers[layer];
@@ -367,6 +389,9 @@ bool q4e_cache_get(q4e_cache * c, int layer, const int32_t * ids, int n, const u
             }
             slot->epoch = c->epoch;
             c->stats.hits++;
+            if (fresh) {
+                fresh[i] = false;
+            }
         } else {
             s = alloc_slot(c, pool);
             if (s < 0 || c->n_jobs + Q4E_EXPERT_PARTS > c->jobs_cap) {
@@ -379,22 +404,37 @@ bool q4e_cache_get(q4e_cache * c, int layer, const int32_t * ids, int n, const u
                 c->jobs[c->n_jobs++] = (job_t) { layer, e, p, pool->slab + (size_t) s * pool->slot_bytes };
             }
             c->stats.misses++;
+            if (fresh) {
+                fresh[i] = true;
+            }
             c->stats.read_bytes += l->bytes[0] + l->bytes[1] + l->bytes[2];
         }
         out[i] = pool->slab + (size_t) s * pool->slot_bytes;
     }
-    if (!flush_jobs(c)) {
-        ok = false;
-    }
     if (!ok) {
-        // the slots of this request may hold partial data
-        for (int i = 0; i < c->n_jobs; i += Q4E_EXPERT_PARTS) {
-            int32_t s = map[c->jobs[i].expert];
-            map[c->jobs[i].expert] = -1;
-            pool->slots[s] = (slot_t) { -1, -1, 0, 0 };
-        }
+        drop_jobs(c, layer);
+        return false;
     }
-    return ok;
+    c->pend_layer = layer;
+    start_jobs(c);
+    return true;
+}
+
+bool q4e_cache_finish(q4e_cache * c) {
+    if (c->pend_layer < 0) {
+        return true;
+    }
+    const int layer = c->pend_layer;
+    c->pend_layer   = -1;
+    if (!wait_jobs(c)) {
+        drop_jobs(c, layer);
+        return false;
+    }
+    return true;
+}
+
+bool q4e_cache_get(q4e_cache * c, int layer, const int32_t * ids, int n, const uint8_t ** out) {
+    return q4e_cache_start(c, layer, ids, n, out, NULL) && q4e_cache_finish(c);
 }
 
 const q4e_cache_layer * q4e_cache_layer_info(const q4e_cache * c, int layer) {

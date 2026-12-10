@@ -21,7 +21,7 @@ typedef struct {
     uint64_t misses;
     uint64_t evictions;
     uint64_t read_bytes;
-    uint64_t read_ns; // wall time spent waiting for the reads
+    uint64_t read_ns; // wall time spent waiting for the reads (not reads that ran during other work)
 } q4e_cache_stats;
 
 typedef struct q4e_cache q4e_cache;
@@ -35,6 +35,12 @@ void        q4e_cache_free(q4e_cache * c);
 // the slots stay valid until the next call
 // returns false on a read error, or if the layer needs more distinct experts than its pool has slots
 bool q4e_cache_get(q4e_cache * c, int layer, const int32_t * ids, int n, const uint8_t ** out);
+
+// the same in two steps, to compute with the cached experts while the missing ones are read: start gives the slots
+// at once and, if fresh is not NULL, marks in fresh[i] the experts whose slots are still being filled; finish waits
+// for those reads (a slot marked fresh may not be read before it returns true); one request at a time
+bool q4e_cache_start(q4e_cache * c, int layer, const int32_t * ids, int n, const uint8_t ** out, bool * fresh);
+bool q4e_cache_finish(q4e_cache * c);
 
 const q4e_cache_layer * q4e_cache_layer_info(const q4e_cache * c, int layer);
 q4e_cache_stats         q4e_cache_get_stats(const q4e_cache * c);
