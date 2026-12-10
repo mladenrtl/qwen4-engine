@@ -1,0 +1,137 @@
+// checks q4e_ctx_write / q4e_ctx_read: a sequence resumed from a saved state gives exactly the logits of the
+// sequence that never stopped
+// usage: test-snapshot MODEL.gguf TEXT_FILE [n_tokens=1200] [split=803]
+#include "q4e_ctx.h"
+#include "q4e_tokenizer.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+static double now_s(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double) ts.tv_sec + ts.tv_nsec * 1e-9;
+}
+
+static int fails = 0;
+
+static void check(bool ok, const char * what) {
+    printf("%s  %s\n", ok ? "ok   " : "FAIL ", what);
+    fails += !ok;
+}
+
+int main(int argc, char ** argv) {
+    if (argc < 3) {
+        fprintf(stderr, "usage: %s MODEL.gguf TEXT_FILE [n_tokens=1200] [split=803]\n", argv[0]);
+        return 1;
+    }
+    const int n_want = argc > 3 ? atoi(argv[3]) : 1200;
+    const int split  = argc > 4 ? atoi(argv[4]) : 803; // not a multiple of the chunk or the key block size
+
+    FILE * f = fopen(argv[2], "rb");
+    if (!f) {
+        fprintf(stderr, "cannot open %s\n", argv[2]);
+        return 1;
+    }
+    fseek(f, 0, SEEK_END);
+    const long len = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    char * text = malloc((size_t) len + 1);
+    if (fread(text, 1, (size_t) len, f) != (size_t) len) {
+        return 1;
+    }
+    fclose(f);
+
+    q4e_params     mp = q4e_params_default();
+    q4e_ctx_params cp = q4e_ctx_params_default();
+    mp.runtime_reserve = q4e_reserve_for_ctx(cp.n_ctx);
+    char        err[256] = { 0 };
+    q4e_model * m = q4e_model_open(argv[1], NULL, &mp, err, sizeof(err));
+    q4e_ctx *   c = m ? q4e_ctx_create(m, &cp, err, sizeof(err)) : NULL;
+    if (!c) {
+        fprintf(stderr, "%s\n", err);
+        return 1;
+    }
+    q4e_tokenizer * tok = q4e_tokenizer_create(m->gguf, err, sizeof(err));
+    const int       n_all = tok ? q4e_tokenize(tok, text, (size_t) len, true, NULL, 0) : 0;
+    int32_t *       ids   = malloc(sizeof(int32_t) * (size_t) (n_all > 0 ? n_all : 1));
+    if (n_all <= 0 || q4e_tokenize(tok, text, (size_t) len, true, ids, n_all) != n_all) {
+        fprintf(stderr, "cannot tokenize %s\n", argv[2]);
+        return 1;
+    }
+    const int n = n_all < n_want ? n_all : n_want;
+    if (split <= 0 || split >= n) {
+        fprintf(stderr, "split must be inside the %d tokens\n", n);
+        return 1;
+    }
+    const int nv = q4e_n_vocab(c);
+    printf("%d tokens, state saved after %d\n", n, split);
+
+    // the sequence that never stops, with the state written on the way
+    char path[] = "/tmp/q4e-test-snapshot-XXXXXX";
+    int  fd     = mkstemp(path);
+    FILE * sf   = fd >= 0 ? fdopen(fd, "w+b") : NULL;
+    if (!sf) {
+        fprintf(stderr, "cannot create a temporary file\n");
+        return 1;
+    }
+    check(q4e_eval_batch(c, ids, split), "evaluate the first part");
+    double t0 = now_s();
+    check(q4e_ctx_write(c, sf), "write the state");
+    const double t_write = now_s() - t0;
+    struct stat st;
+    fstat(fileno(sf), &st);
+    check(q4e_eval_batch(c, ids + split, n - split), "evaluate the rest");
+    float * a = malloc(sizeof(float) * (size_t) nv);
+    memcpy(a, q4e_logits(c), sizeof(float) * (size_t) nv);
+
+    // resumed from the file in a context that evaluated something else meanwhile
+    q4e_ctx_reset(c);
+    check(q4e_eval_batch(c, ids + 100, 40), "evaluate other tokens");
+    rewind(sf);
+    t0 = now_s();
+    check(q4e_ctx_read(c, sf), "read the state");
+    const double t_read = now_s() - t0;
+    check(q4e_n_past(c) == split && memcmp(q4e_ctx_tokens(c), ids, sizeof(int32_t) * (size_t) split) == 0, "the state holds the first part");
+    check(q4e_eval_batch(c, ids + split, n - split), "evaluate the rest again");
+    const float * b    = q4e_logits(c);
+    float         diff = 0;
+    for (int i = 0; i < nv; i++) {
+        diff = fmaxf(diff, fabsf(a[i] - b[i]));
+    }
+    check(memcmp(a, b, sizeof(float) * (size_t) nv) == 0, "the same logits, bit for bit");
+    printf("      largest logit difference %g; state %.1f MiB, written in %.2f s, read in %.2f s\n", diff, st.st_size / 1048576.0, t_write, t_read);
+
+    // one flipped bit in the middle of the attention cache or the recurrent state is caught by the checksum
+    const long mid = (long) st.st_size / 2;
+    fseek(sf, mid, SEEK_SET);
+    const int byte = fgetc(sf);
+    fseek(sf, mid, SEEK_SET);
+    fputc(byte ^ 1, sf);
+    rewind(sf);
+    check(!q4e_ctx_read(c, sf) && q4e_n_past(c) == 0, "a state with one flipped bit is refused");
+    fseek(sf, mid, SEEK_SET);
+    fputc(byte, sf);
+    rewind(sf);
+    check(q4e_ctx_read(c, sf) && q4e_n_past(c) == split, "the repaired state is read again");
+
+    // a file with more after its end, or a damaged header, is refused too
+    fseek(sf, 0, SEEK_END);
+    fputc(0, sf);
+    rewind(sf);
+    check(!q4e_ctx_read(c, sf) && q4e_n_past(c) == 0, "a state with data after its end is refused");
+    rewind(sf);
+    fputc('X', sf);
+    rewind(sf);
+    check(!q4e_ctx_read(c, sf) && q4e_n_past(c) == 0, "a damaged header is refused");
+
+    fclose(sf);
+    unlink(path);
+    printf(fails ? "%d checks failed\n" : "all snapshot checks passed\n", fails);
+    return fails ? 1 : 0;
+}

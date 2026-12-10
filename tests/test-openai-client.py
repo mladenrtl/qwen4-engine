@@ -12,7 +12,7 @@ from openai import OpenAI
 MODEL = sys.argv[1]
 PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 18082
 TOOLS = json.load(open("examples/tools.json"))
-server = subprocess.Popen(["build/q4e-server", MODEL, "--port", str(PORT)], stderr=subprocess.DEVNULL)
+server = subprocess.Popen(["build/q4e-server", MODEL, "--port", str(PORT), "--snapshot-gb", "0"], stderr=subprocess.DEVNULL)
 ok = True
 
 

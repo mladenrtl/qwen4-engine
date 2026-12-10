@@ -55,7 +55,7 @@ curl -s localhost:18081/v1/chat/completions -H 'Content-Type: application/json' 
   -d '{"messages":[{"role":"user","content":"Hi!"}]}'
 ```
 
-It handles one request at a time. A request that continues the previous conversation reuses its context, and any other request starts over. Add `--api-key KEY` to require a key.
+It handles one request at a time. A request that continues the previous conversation reuses its context; any other request resumes from the longest saved state with the same beginning (`--snapshot-gb N` limits their disk use, default 4, 0 turns them off). Snapshots hold the conversation's tokens (system prompt, messages, tool output) in plain form until the limit pushes them out; delete `~/.cache/q4e-engine/snapshots` to remove them. Add `--api-key KEY` to require a key.
 
 ## Pi agent
 
@@ -74,7 +74,7 @@ Start the server as above, then add a provider to the `providers` object in `~/.
 pi --provider my-provider --model qwen4 --thinking off
 ```
 
-The first request of each pi session reads about 4,200 tokens of system prompt and tools, which takes about 3.5 minutes. After that, each turn only reads the new messages.
+The first pi session reads pi's system prompt and tools (about 6,000 tokens), which takes about 4–5 minutes. The server saves its state after that part in `~/.cache/q4e-engine/snapshots`, so later sessions with the same start begin in a few seconds, also after a restart. Within a session, each turn only reads the new messages.
 
 ## Less memory
 

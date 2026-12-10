@@ -5,6 +5,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 
 typedef struct {
     int  n_ctx;     // max tokens of the sequence
@@ -35,3 +36,10 @@ const float * q4e_logits(const q4e_ctx * c);
 int           q4e_n_vocab(const q4e_ctx * c);
 int           q4e_n_past(const q4e_ctx * c);
 uint64_t      q4e_ctx_bytes(const q4e_ctx * c);
+
+// the state of the sequence (its n_past tokens, recurrent states, attention cache and logits), to resume it later
+// without evaluating the tokens again; a state is read back only by a context of the same model and the same input mode
+// whose n_ctx holds its tokens. Both return false on any error; after a failed read the context is reset.
+bool q4e_ctx_write(const q4e_ctx * c, FILE * f);
+bool q4e_ctx_read(q4e_ctx * c, FILE * f);
+const int32_t * q4e_ctx_tokens(const q4e_ctx * c);

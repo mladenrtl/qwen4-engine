@@ -1326,6 +1326,107 @@ void q4e_ctx_reset(q4e_ctx * c) {
     c->n_past = 0;
 }
 
+// state file: a header of the shapes it was written for, the tokens, the logits, then per layer what it keeps,
+// then a checksum of all of it and the magic again
+#define STATE_MAGIC   0x53453451u // "Q4ES"
+#define STATE_VERSION 2
+#define STATE_SHAPE   17
+
+static void state_shape(const q4e_ctx * c, int32_t * h) {
+    const int32_t v[STATE_SHAPE] = { STATE_VERSION, c->n_layer,  c->n_embd,     c->hc_dim,    c->n_head_kv, c->d_head,
+                                     c->v_heads,    c->d_state,  c->conv_k,     c->conv_ch,   c->idx_dim,   c->kpool,
+                                     c->ple_conv_k, c->ple_ngram, c->n_vocab, c->params.fine ? 1 : 0, c->params.exact ? 1 : 0 };
+    memcpy(h, v, sizeof(v));
+}
+
+typedef struct {
+    FILE *   f;
+    bool     wr;
+    uint64_t sum;
+} state_file;
+
+// 64-bit words folded in like FNV-1a: fast enough for hundreds of MiB, and any changed bit changes it
+static uint64_t state_sum(uint64_t h, const void * p, size_t n) {
+    const uint8_t * b = p;
+    size_t          i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t w;
+        memcpy(&w, b + i, 8);
+        h = (h ^ w) * 0x100000001b3ull;
+    }
+    for (; i < n; i++) {
+        h = (h ^ b[i]) * 0x100000001b3ull;
+    }
+    return h;
+}
+
+static bool io(state_file * sf, void * p, size_t n) {
+    if (n == 0) {
+        return true;
+    }
+    const bool ok = (sf->wr ? fwrite(p, 1, n, sf->f) : fread(p, 1, n, sf->f)) == n;
+    sf->sum       = ok ? state_sum(sf->sum, p, n) : sf->sum;
+    return ok;
+}
+
+static bool state_io(q4e_ctx * c, FILE * f, bool wr) {
+    state_file sf    = { f, wr, 0xcbf29ce484222325ull };
+    uint32_t   magic = STATE_MAGIC;
+    int32_t    shape[STATE_SHAPE], want[STATE_SHAPE], n = c->n_past;
+    state_shape(c, want);
+    memcpy(shape, want, sizeof(shape));
+    if (!io(&sf, &magic, 4) || !io(&sf, shape, sizeof(shape)) || !io(&sf, &n, 4)) {
+        return false;
+    }
+    if (!wr && (magic != STATE_MAGIC || memcmp(shape, want, sizeof(shape)) != 0 || n < 0 || n > c->params.n_ctx)) {
+        return false;
+    }
+    const size_t un = (size_t) n, kv_row = (size_t) c->n_head_kv * (size_t) c->d_head;
+    bool         ok = io(&sf, c->tokens, sizeof(int32_t) * un) && io(&sf, c->logits, sizeof(float) * (size_t) c->n_vocab);
+    for (int il = 0; ok && il < c->n_layer; il++) {
+        layer_t * l = &c->layers[il];
+        if (l->gdn_state) {
+            ok = io(&sf, l->gdn_state, sizeof(float) * (size_t) c->v_heads * (size_t) c->d_state * (size_t) c->d_state) &&
+                 io(&sf, l->conv_hist, sizeof(float) * (size_t) (c->conv_k - 1) * (size_t) c->conv_ch);
+        }
+        if (ok && l->ple_hist) {
+            ok = io(&sf, l->ple_hist, sizeof(float) * (size_t) (c->ple_conv_k - 1) * (size_t) c->ple_ngram * (size_t) c->hc_dim);
+        }
+        if (ok && l->kv_k) {
+            ok = io(&sf, l->kv_k, sizeof(float16_t) * un * kv_row) && io(&sf, l->kv_v, sizeof(float16_t) * un * kv_row) &&
+                 io(&sf, l->idx_raw, sizeof(float16_t) * un * (size_t) c->idx_dim) &&
+                 io(&sf, l->idx_pool, sizeof(float16_t) * (un / (size_t) c->kpool) * (size_t) c->idx_dim);
+        }
+    }
+    // the trailer: the checksum of everything before it, then the magic; nothing may follow
+    uint64_t sum = sf.sum, got = sum;
+    uint32_t end = STATE_MAGIC;
+    if (ok) {
+        ok = wr ? fwrite(&sum, 8, 1, f) == 1 && fwrite(&end, 4, 1, f) == 1
+                : fread(&got, 8, 1, f) == 1 && fread(&end, 4, 1, f) == 1 && got == sum && end == STATE_MAGIC && fgetc(f) == EOF;
+    }
+    if (!wr) {
+        c->n_past = ok ? n : 0;
+    }
+    return ok;
+}
+
+bool q4e_ctx_write(const q4e_ctx * c, FILE * f) {
+    return state_io((q4e_ctx *) c, f, true) && fflush(f) == 0;
+}
+
+bool q4e_ctx_read(q4e_ctx * c, FILE * f) {
+    if (!state_io(c, f, false)) {
+        q4e_ctx_reset(c);
+        return false;
+    }
+    return true;
+}
+
+const int32_t * q4e_ctx_tokens(const q4e_ctx * c) {
+    return c->tokens;
+}
+
 const float * q4e_logits(const q4e_ctx * c) {
     return c->logits;
 }

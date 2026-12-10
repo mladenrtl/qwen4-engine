@@ -3,8 +3,10 @@
 usage: test-server.py MODEL.gguf [PORT]"""
 import json
 import socket
+import os
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -65,7 +67,10 @@ def chat(messages, **kw):
     return call("/v1/chat/completions", dict(messages=messages, **kw))
 
 
-server = subprocess.Popen(["build/q4e-server", MODEL, "--port", str(PORT), "--api-key", KEY], stderr=subprocess.PIPE, text=True)
+SNAPS = tempfile.mkdtemp(prefix="q4e-test-snapshots-")
+open(os.path.join(SNAPS, "left-by-a-crash.q4es.tmp"), "wb").write(b"half written")
+open(os.path.join(SNAPS, "other-model.q4es"), "wb").write(b"Q4EP" + bytes(40))
+server = subprocess.Popen(["build/q4e-server", MODEL, "--port", str(PORT), "--api-key", KEY, "--snapshots", SNAPS], stderr=subprocess.PIPE, text=True)
 try:
     for _ in range(600):
         try:
@@ -179,6 +184,22 @@ try:
     s, r = chat([{"role": "user", "content": "Say ok."}], temperature=0, max_tokens=5)
     check("a client that leaves does not hold the server", s == 200 and time.time() - t0 < 20, (s, time.time() - t0))
 
+    # snapshots: a new conversation with the same long system message resumes from the saved state
+    system = {"role": "system", "content": "You are a terse assistant. Reference notes follow.\n" +
+              " ".join(f"Note {i}: the value of item {i} is {i * 7 % 13}." for i in range(70))}
+    left = sorted(os.listdir(SNAPS))
+    check("half-written snapshots are removed at start, unusable ones kept", left == ["other-model.q4es"], left)
+    first = [system, {"role": "user", "content": "What is the value of item 5? Answer with the number only."}]
+    s, r1 = chat(first, temperature=0, max_tokens=8)
+    saved = [f for f in os.listdir(SNAPS) if f.endswith(".q4es")]
+    check("snapshot saved at the message boundary", s == 200 and len(saved) >= 1, saved)
+    s, r = chat([system, {"role": "user", "content": "What is the value of item 9? Answer with the number only."}], temperature=0, max_tokens=8)
+    cached = r.get("usage", {}).get("prompt_tokens_details", {}).get("cached_tokens", 0) if s == 200 else 0
+    check("a new conversation resumes from it", s == 200 and cached >= 600, r.get("usage") if s == 200 else r)
+    s, r3 = chat(first, temperature=0, max_tokens=8)
+    check("the resumed state gives the same answer", s == 200 and r3["choices"][0]["message"]["content"] == r1["choices"][0]["message"]["content"],
+          (r1["choices"][0]["message"]["content"], r3["choices"][0]["message"]["content"] if s == 200 else r3))
+
     # the server is still fine
     s, r = call("/health", key=None)
     check("still healthy", s == 200, r)
@@ -189,6 +210,9 @@ finally:
     except subprocess.TimeoutExpired:
         server.kill()
         log = server.communicate()[1]
+    for f in os.listdir(SNAPS):
+        os.unlink(os.path.join(SNAPS, f))
+    os.rmdir(SNAPS)
     if failed:
         print("--- server log (last lines)")
         print("\n".join(log.strip().split("\n")[-25:]))

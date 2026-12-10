@@ -1,9 +1,11 @@
 // HTTP server with the OpenAI-style chat API for the engine: one model, one request at a time
-// usage: q4e-server MODEL.gguf [--host 127.0.0.1] [--port 8080] [--ctx N] [--limit GIB] [--think] [--api-key KEY] [--cors ORIGIN] [--coarse]
+// usage: q4e-server MODEL.gguf [--host 127.0.0.1] [--port 8080] [--ctx N] [--limit GIB] [--think] [--api-key KEY] [--cors ORIGIN] [--coarse] [--snapshots DIR] [--snapshot-gb N]
 //   GET  /health, GET /v1/models, POST /v1/chat/completions (messages, tools, stream, max_tokens, temperature, top_p, top_k,
 //   min_p, presence_penalty, seed, stop, reasoning_effort or enable_thinking, tool_choice "auto" or "none")
 // --think  answers reason first unless the request says otherwise; --cors allows one browser origin ("*" for any)
 // the context of the last conversation is kept: a request that continues it only evaluates the new messages
+// --snapshots DIR (default ~/.cache/q4e-engine/snapshots) and --snapshot-gb N (default 4, 0 turns them off): the state
+// at message boundaries of long prompts is saved there, and a new request that starts with the same tokens resumes from it
 #include "q4e_chat.h"
 #include "q4e_ctx.h"
 #include "q4e_sample.h"
@@ -17,7 +19,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <dirent.h>
+#include <fcntl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
@@ -28,6 +33,19 @@
 #define MAX_CALLS   32
 #define MAX_STOPS   8
 #define PROMPT_SLICE 256 // prompt tokens per progress line
+#define SNAP_MAGIC   0x50453451u // "Q4EP"
+#define SNAP_GAP     512  // fewest tokens between two snapshots of one prompt
+#define SNAP_EVERY   2048 // a snapshot at least this often inside one long message
+#define MAX_SNAPS    256
+#define SNAPS_PER_REQUEST 3 // the first message starts of a prompt are the ones other requests share
+
+typedef struct {
+    char *    path;
+    int       n;
+    int32_t * tokens;
+    uint64_t  bytes;
+    time_t    used;
+} snapshot;
 
 typedef struct {
     q4e_model *     m;
@@ -48,6 +66,14 @@ typedef struct {
     q4e_tool_call last_calls[MAX_CALLS];
     int           n_last_calls;
     uint64_t      n_requests;
+
+    // saved states, newest use last
+    char *   snap_dir;
+    uint64_t snap_max; // bytes on disk, 0 when off
+    uint64_t model_id;
+    int32_t  im_start;
+    snapshot snaps[MAX_SNAPS];
+    int      n_snaps;
 } server;
 
 static volatile sig_atomic_t quit = 0;
@@ -235,10 +261,207 @@ static bool is_last_answer(const server * s, const q4e_json * msg) {
 
 // what has to be evaluated for a request: the tokens after the part of the conversation that is already in the context
 // returns false with a message in err; n_cached is the number of context tokens that are kept
-static bool plan_prompt(server * s, const q4e_json * messages, const q4e_json * tools, const char * effort, q4e_tokens * todo, int * n_cached, char * err,
-                        size_t err_size) {
+//
+// snapshots: [magic, model id, n, tokens] then the engine state
+//
+
+static uint64_t fnv64(const void * p, size_t n, uint64_t h) {
+    const uint8_t * b = p;
+    for (size_t i = 0; i < n; i++) {
+        h = (h ^ b[i]) * 0x100000001b3ull;
+    }
+    return h;
+}
+
+static uint64_t snap_bytes(const server * s) {
+    uint64_t t = 0;
+    for (int i = 0; i < s->n_snaps; i++) {
+        t += s->snaps[i].bytes;
+    }
+    return t;
+}
+
+static void snap_drop(server * s, int i, bool remove_file) {
+    if (remove_file) {
+        unlink(s->snaps[i].path);
+    }
+    free(s->snaps[i].path);
+    free(s->snaps[i].tokens);
+    s->snaps[i] = s->snaps[--s->n_snaps];
+}
+
+// the least recently used files go until the total fits; the entry with the tokens `keep` stays
+static void snap_trim(server * s, uint64_t max, const int32_t * keep) {
+    while (snap_bytes(s) > max) {
+        int old = -1;
+        for (int i = 0; i < s->n_snaps; i++) {
+            if (s->snaps[i].tokens != keep || !keep) {
+                old = old < 0 || s->snaps[i].used < s->snaps[old].used ? i : old;
+            }
+        }
+        if (old < 0) {
+            return;
+        }
+        snap_drop(s, old, true);
+    }
+}
+
+// reads the header; the tokens are returned in *tokens when asked
+static bool snap_header(const server * s, FILE * f, int * n, int32_t ** tokens) {
+    uint32_t magic = 0;
+    uint64_t model = 0;
+    if (fread(&magic, 4, 1, f) != 1 || fread(&model, 8, 1, f) != 1 || fread(n, 4, 1, f) != 1 || magic != SNAP_MAGIC || model != s->model_id || *n <= 0 ||
+        *n > s->n_ctx) {
+        return false;
+    }
+    if (!tokens) {
+        return fseek(f, (long) sizeof(int32_t) * *n, SEEK_CUR) == 0;
+    }
+    *tokens = malloc(sizeof(int32_t) * (size_t) *n);
+    if (*tokens && fread(*tokens, sizeof(int32_t), (size_t) *n, f) == (size_t) *n) {
+        return true;
+    }
+    free(*tokens);
+    *tokens = NULL;
+    return false;
+}
+
+// every snapshot file in the folder: usable ones with their tokens, the others (another model or input mode, a larger
+// context) only with their size, so they count against the limit and are the first to go; half-written files are removed
+static void snap_index(server * s) {
+    DIR * d = opendir(s->snap_dir);
+    for (struct dirent * e; d && (e = readdir(d));) {
+        const size_t len = strlen(e->d_name);
+        const bool   tmp = len > 9 && strcmp(e->d_name + len - 9, ".q4es.tmp") == 0;
+        if (!tmp && (len < 6 || strcmp(e->d_name + len - 5, ".q4es") != 0)) {
+            continue;
+        }
+        char * path = malloc(strlen(s->snap_dir) + len + 2);
+        sprintf(path, "%s/%s", s->snap_dir, e->d_name);
+        if (tmp || s->n_snaps == MAX_SNAPS) {
+            unlink(path);
+            free(path);
+            continue;
+        }
+        FILE *      f = fopen(path, "rb");
+        struct stat st;
+        snapshot    sn = { path, 0, NULL, 0, 0 };
+        if (!f || fstat(fileno(f), &st) != 0) {
+            free(path);
+        } else {
+            if (!snap_header(s, f, &sn.n, &sn.tokens)) {
+                sn.n    = 0;
+                st.st_mtime = 0; // unusable here: gone first
+            }
+            sn.bytes = (uint64_t) st.st_size;
+            sn.used  = st.st_mtime;
+            s->snaps[s->n_snaps++] = sn;
+        }
+        if (f) {
+            fclose(f);
+        }
+    }
+    if (d) {
+        closedir(d);
+    }
+    snap_trim(s, s->snap_max, NULL);
+}
+
+// the longest snapshot that is a beginning of the prompt, shorter than it, or -1
+static int snap_find(const server * s, const int32_t * ids, int n) {
+    int best = -1;
+    for (int i = 0; i < s->n_snaps; i++) {
+        const snapshot * sn = &s->snaps[i];
+        if (sn->tokens && sn->n < n && (best < 0 || sn->n > s->snaps[best].n) && memcmp(sn->tokens, ids, sizeof(int32_t) * (size_t) sn->n) == 0) {
+            best = i;
+        }
+    }
+    return best;
+}
+
+static void snap_save(server * s) {
+    const int       n   = q4e_n_past(s->c);
+    const int32_t * ids = q4e_ctx_tokens(s->c);
+    for (int i = 0; i < s->n_snaps; i++) {
+        if (s->snaps[i].tokens && s->snaps[i].n == n && memcmp(s->snaps[i].tokens, ids, sizeof(int32_t) * (size_t) n) == 0) {
+            return;
+        }
+    }
+    const double t0 = now_s();
+    char *       path = malloc(strlen(s->snap_dir) + 64), *tmp = malloc(strlen(s->snap_dir) + 72);
+    sprintf(path, "%s/%016llx-%d.q4es", s->snap_dir, (unsigned long long) fnv64(ids, sizeof(int32_t) * (size_t) n, 0xcbf29ce484222325ull), n);
+    sprintf(tmp, "%s.tmp", path);
+    FILE *         f     = fopen(tmp, "wb");
+    const uint32_t magic = SNAP_MAGIC;
+    if (f) {
+        fcntl(fileno(f), F_NOCACHE, 1); // the file must not take memory from the experts
+    }
+    bool ok = f && fwrite(&magic, 4, 1, f) == 1 && fwrite(&s->model_id, 8, 1, f) == 1 && fwrite(&n, 4, 1, f) == 1 &&
+              fwrite(ids, sizeof(int32_t), (size_t) n, f) == (size_t) n && q4e_ctx_write(s->c, f);
+    struct stat st = { 0 };
+    ok = ok && fstat(fileno(f), &st) == 0;
+    ok = (f ? fclose(f) == 0 : false) && ok && rename(tmp, path) == 0;
+    if (!ok) {
+        unlink(tmp);
+        fprintf(stderr, "snapshot: cannot write %s\n", path);
+        free(path);
+        free(tmp);
+        return;
+    }
+    free(tmp);
+    // another prompt whose tokens hash to the same name: its file was just replaced
+    for (int i = 0; i < s->n_snaps; i++) {
+        if (strcmp(s->snaps[i].path, path) == 0) {
+            snap_drop(s, i, false);
+            break;
+        }
+    }
+    if (s->n_snaps == MAX_SNAPS) {
+        int old = 0;
+        for (int i = 1; i < s->n_snaps; i++) {
+            old = s->snaps[i].used < s->snaps[old].used ? i : old;
+        }
+        snap_drop(s, old, true);
+    }
+    snapshot sn = { path, n, malloc(sizeof(int32_t) * (size_t) n), (uint64_t) st.st_size, time(NULL) };
+    memcpy(sn.tokens, ids, sizeof(int32_t) * (size_t) n);
+    s->snaps[s->n_snaps++] = sn;
+    snap_trim(s, s->snap_max, sn.tokens);
+    fprintf(stderr, "snapshot: saved %d tokens (%.0f MiB) in %.1f s\n", n, st.st_size / 1048576.0, now_s() - t0);
+}
+
+static bool snap_restore(server * s, int i) {
+    snapshot *   sn = &s->snaps[i];
+    const double t0 = now_s();
+    FILE *       f  = fopen(sn->path, "rb");
+    int          n  = 0;
+    if (f) {
+        fcntl(fileno(f), F_NOCACHE, 1);
+    }
+    const bool ok = f && snap_header(s, f, &n, NULL) && n == sn->n && q4e_ctx_read(s->c, f) && q4e_n_past(s->c) == n &&
+                    memcmp(q4e_ctx_tokens(s->c), sn->tokens, sizeof(int32_t) * (size_t) n) == 0;
+    if (f) {
+        fclose(f);
+    }
+    if (!ok) {
+        fprintf(stderr, "snapshot: cannot read %s, removed\n", sn->path);
+        q4e_ctx_reset(s->c);
+        snap_drop(s, i, true);
+        return false;
+    }
+    memcpy(s->hist, sn->tokens, sizeof(int32_t) * (size_t) n);
+    sn->used = time(NULL);
+    utimes(sn->path, NULL);
+    fprintf(stderr, "snapshot: resumed %d tokens in %.1f s\n", n, now_s() - t0);
+    return true;
+}
+
+static bool plan_prompt(server * s, const q4e_json * messages, const q4e_json * tools, const char * effort, q4e_tokens * todo, int * n_cached, int * snap,
+                        bool * whole, char * err, size_t err_size) {
     const int n_past = q4e_n_past(s->c);
     todo->n = 0;
+    *snap   = -1;
+    *whole  = false; // true when the prompt was rendered whole, so its beginning can be shared with other requests
 
     // the conversation of the last answer, continued: the answer is in the context exactly as it was generated
     int k = -1;
@@ -264,6 +487,7 @@ static bool plan_prompt(server * s, const q4e_json * messages, const q4e_json * 
     }
 
     // otherwise the whole prompt: kept if the context is its beginning, else the context starts again
+    *whole         = true;
     q4e_tokens all = { 0 };
     if (!q4e_chat_render(&all, s->tok, messages, tools, effort, err, err_size)) {
         q4e_tokens_free(&all);
@@ -271,6 +495,12 @@ static bool plan_prompt(server * s, const q4e_json * messages, const q4e_json * 
     }
     const bool prefix = n_past > 0 && n_past < all.n && memcmp(all.ids, s->hist, sizeof(int32_t) * (size_t) n_past) == 0;
     *n_cached = prefix ? n_past : 0;
+    // a saved state that covers more of the prompt than the context does
+    const int j = snap_find(s, all.ids, all.n);
+    if (j >= 0 && s->snaps[j].n > *n_cached) {
+        *snap     = j;
+        *n_cached = s->snaps[j].n;
+    }
     todo->cap = all.n - *n_cached;
     todo->ids = malloc(sizeof(int32_t) * (size_t) (todo->cap > 0 ? todo->cap : 1));
     todo->n   = todo->cap;
@@ -449,8 +679,9 @@ static void chat_completions(server * s, int fd, const char * body, size_t body_
     const bool usage_chunk = (v = q4e_json_get(q4e_json_get(req, "stream_options"), "include_usage")) && v->type == Q4E_J_BOOL && v->b;
 
     q4e_tokens todo = { 0 };
-    int        n_cached = 0;
-    if (!bad && !plan_prompt(s, messages, tools, effort, &todo, &n_cached, err, sizeof(err))) {
+    int        n_cached = 0, snap = -1;
+    bool       whole    = false;
+    if (!bad && !plan_prompt(s, messages, tools, effort, &todo, &n_cached, &snap, &whole, err, sizeof(err))) {
         bad = err;
     }
     if (bad) {
@@ -470,22 +701,45 @@ static void chat_completions(server * s, int fd, const char * body, size_t body_
 
     // from here on the context changes; the last answer is no longer what it holds
     s->have_last = false;
-    if (n_cached == 0) {
+    // a snapshot that cannot be read is removed; then the prompt is planned again without it
+    while (snap >= 0 && !snap_restore(s, snap)) {
+        q4e_tokens_free(&todo);
+        if (!plan_prompt(s, messages, tools, effort, &todo, &n_cached, &snap, &whole, err, sizeof(err))) {
+            respond_error(s, fd, 400, "Bad Request", "invalid_request_error", "invalid_request", err);
+            q4e_tokens_free(&todo);
+            q4e_json_free(req);
+            return;
+        }
+    }
+    if (snap < 0 && n_cached == 0) {
         q4e_ctx_reset(s->c);
     }
     fprintf(stderr, "request: %d messages, %d tools, prompt %d tokens (%d reused, %d to evaluate)\n", messages->n,
             tools && tools->type == Q4E_J_ARR ? tools->n : 0, n_prompt, n_cached, todo.n);
     if (stream && !send_stream_headers(s, fd)) {
-        // the client is gone already; the context is unchanged
+        // the client is gone already; the context is the planned beginning (maybe resumed from a snapshot), and hist matches it
         q4e_tokens_free(&todo);
         q4e_json_free(req);
         return;
     }
     const double t0 = now_s();
     memcpy(s->hist + q4e_n_past(s->c), todo.ids, sizeof(int32_t) * (size_t) todo.n);
-    // evaluated in slices, so a long prompt reports progress and stops when the client leaves
+    // evaluated in slices, so a long prompt reports progress and stops when the client leaves; a slice also ends
+    // where a message starts, to save the state there for later requests with the same beginning
+    // snapshots only of a prompt rendered whole: the tail of a continued conversation, rendered from the answer as it was
+    // generated, is a beginning no new request repeats
+    int last_snap = n_cached, n_saved = 0;
     for (int done = 0; done < todo.n;) {
-        const int n = todo.n - done < PROMPT_SLICE ? todo.n - done : PROMPT_SLICE;
+        int        n    = todo.n - done < PROMPT_SLICE ? todo.n - done : PROMPT_SLICE;
+        bool       at   = false;
+        const bool save = s->snap_max && whole && n_saved < SNAPS_PER_REQUEST;
+        for (int k = done + 1; save && k < done + n; k++) {
+            if (todo.ids[k] == s->im_start && n_cached + k - last_snap >= SNAP_GAP) {
+                n  = k - done;
+                at = true;
+                break;
+            }
+        }
         if (!q4e_eval_batch(s->c, todo.ids + done, n)) {
             // a failed evaluation leaves the context unknown
             q4e_ctx_reset(s->c);
@@ -513,6 +767,12 @@ static void chat_completions(server * s, int fd, const char * body, size_t body_
             q4e_tokens_free(&todo);
             q4e_json_free(req);
             return;
+        }
+        const int pos = n_cached + done;
+        if (save && done < todo.n && (at || pos - last_snap >= SNAP_EVERY)) {
+            snap_save(s);
+            last_snap = pos;
+            n_saved++;
         }
         if (todo.n > PROMPT_SLICE) {
             const double dt = now_s() - t0, rate = done / (dt > 1e-9 ? dt : 1e-9);
@@ -791,7 +1051,7 @@ static void handle(server * s, int fd) {
 
 int main(int argc, char ** argv) {
     if (argc < 2) {
-        fprintf(stderr, "usage: %s MODEL.gguf [--host 127.0.0.1] [--port 8080] [--ctx N] [--limit GIB] [--think] [--api-key KEY] [--cors ORIGIN] [--coarse]\n",
+        fprintf(stderr, "usage: %s MODEL.gguf [--host 127.0.0.1] [--port 8080] [--ctx N] [--limit GIB] [--think] [--api-key KEY] [--cors ORIGIN] [--coarse] [--snapshots DIR] [--snapshot-gb N]\n",
                 argv[0]);
         return 1;
     }
@@ -800,6 +1060,7 @@ int main(int argc, char ** argv) {
     server         s  = { 0 };
     const char *   host = "127.0.0.1";
     int            port = 8080;
+    double         snap_gb = 4;
     cp.n_ctx = 8192;
     for (int i = 2; i < argc; i++) {
         const char * a = argv[i];
@@ -825,6 +1086,10 @@ int main(int argc, char ** argv) {
             s.api_key = v;
         } else if (strcmp(a, "--cors") == 0) {
             s.cors = v;
+        } else if (strcmp(a, "--snapshots") == 0) {
+            s.snap_dir = strdup(v);
+        } else if (strcmp(a, "--snapshot-gb") == 0) {
+            snap_gb = atof(v);
         } else {
             fprintf(stderr, "unknown argument %s\n", a);
             return 1;
@@ -849,6 +1114,41 @@ int main(int argc, char ** argv) {
     s.im_end    = q4e_token_find(s.tok, "<|im_end|>");
     s.end_think = q4e_token_find(s.tok, "</think>");
     s.tool_call = q4e_token_find(s.tok, "<tool_call>");
+    s.im_start  = q4e_token_find(s.tok, "<|im_start|>");
+
+    // snapshots belong to one model: the name, size and modification time of both files (a file replaced by another one
+    // with the same name and size has a new time), and the input mode
+    char second[4096];
+    snprintf(second, sizeof(second), "%s", argv[1]);
+    char * split = strstr(second, "-00001-of-00002");
+    if (split) {
+        split[5] = '2';
+    }
+    uint64_t id = 0xcbf29ce484222325ull;
+    for (int k = 0; k < (split ? 2 : 1); k++) {
+        const char * path = k ? second : argv[1];
+        struct stat  mst  = { 0 };
+        stat(path, &mst);
+        const char * base = strrchr(path, '/') ? strrchr(path, '/') + 1 : path;
+        id                = fnv64(base, strlen(base), id);
+        id                = fnv64(&mst.st_size, sizeof(mst.st_size), id);
+        id                = fnv64(&mst.st_mtimespec.tv_sec, sizeof(mst.st_mtimespec.tv_sec), id);
+    }
+    s.model_id = id ^ (cp.fine ? 0 : 1);
+    s.snap_max = snap_gb > 0 ? (uint64_t) (snap_gb * 1073741824.0) : 0;
+    if (s.snap_max && !s.snap_dir) {
+        const char * home = getenv("HOME");
+        s.snap_dir = malloc(strlen(home ? home : ".") + 40);
+        sprintf(s.snap_dir, "%s/.cache", home ? home : ".");
+        mkdir(s.snap_dir, 0755);
+        strcat(s.snap_dir, "/q4e-engine");
+        mkdir(s.snap_dir, 0755);
+        strcat(s.snap_dir, "/snapshots");
+    }
+    if (s.snap_max) {
+        mkdir(s.snap_dir, 0755);
+        snap_index(&s);
+    }
 
     // a client that goes away must not stop the server; an interrupt ends it after the request in work
     struct sigaction sa = { 0 };
@@ -869,6 +1169,10 @@ int main(int argc, char ** argv) {
     }
     fprintf(stderr, "q4e-server: http://%s:%d/v1/chat/completions, context %d tokens, expert cache %.2f GiB%s\n", host, port, cp.n_ctx,
             q4e_cache_bytes(s.m->cache) / 1073741824.0, s.api_key ? ", API key required" : "");
+    if (s.snap_max) {
+        fprintf(stderr, "q4e-server: snapshots in %s, %d saved (%.2f of %.1f GiB)\n", s.snap_dir, s.n_snaps, snap_bytes(&s) / 1073741824.0,
+                s.snap_max / 1073741824.0);
+    }
     if (strcmp(host, "127.0.0.1") != 0 && !s.api_key) {
         fprintf(stderr, "q4e-server: warning: reachable from other machines without an API key\n");
     }

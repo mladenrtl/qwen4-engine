@@ -28,6 +28,7 @@ Tools take the first file; the second is found next to it. Loading takes a few s
 make                                   # build/libq4e.a and the tools
 make test MODEL="<file1> <file2>"      # decoders, kernels, tokenizer, chat format
 make test-server MODEL=<file1>         # starts the server and runs tests/test-server.py
+make test-snapshot MODEL=<file1>       # a resumed sequence gives bit-for-bit the same logits
 make build/ref-dump build/ref-render   # llama.cpp reference tools (need ref/llama-build)
 ```
 
@@ -72,12 +73,12 @@ build/q4e-gen <file1> <dump-or-text-file> <n>      # benchmark generation
 
 - **Inputs are quantized, not only weights.** Kernels take inputs as 15-bit integers split into a value and a rest part. 8-bit inputs (`--coarse`) are faster but give a 7% error on the residual; do not make them the default.
 - **Any change to the forward pass must be checked against llama.cpp** with `build/test-forward`. Small differences in the last layers on long prompts are numeric noise between implementations (llama.cpp CPU and Metal differ from each other by more); a difference in early layers is a bug.
-- **The engine cannot rewind.** The Gated DeltaNet layers keep recurrent state, so a changed prompt prefix means `q4e_ctx_reset` and a full re-evaluation. The server reuses context only when the new request extends its last answer.
+- **The engine cannot rewind.** The Gated DeltaNet layers keep recurrent state, so a changed prompt prefix means `q4e_ctx_reset` and a full re-evaluation. The server reuses context when the new request extends its last answer, or resumes from a saved snapshot (`q4e_ctx_write` / `q4e_ctx_read`, task 5.6) that matches the start of the prompt. Any new state in `q4e_ctx` must be added to the snapshot format, or resumed sequences silently differ; `build/test-snapshot` checks that the logits stay bit for bit equal.
 - **Tokenize the whole prompt in one pass.** Tokenizing pieces separately changes token boundaries. User text is protected from being read as control tokens with `q4e_tokenize_ranges`.
 - **The tool-call parser returns only complete, well-formed calls** and never reads structure inside parameter values. Calls in a cut-off answer or inside reasoning are not run.
 - **The MTP head (layer 40) is not implemented** and gets no cache slots; it measured break-even and was skipped.
 - **Cache size matters, the eviction rule does not.** Clock eviction is about as good as LRU here; see task 1.5 before trying another rule.
-- Prompt evaluation runs in chunks of 32 tokens, layer by layer. A first request from an agent with a long system prompt (pi: about 4,200 tokens) takes about 3.5 minutes.
+- Prompt evaluation runs in chunks of 32 tokens, layer by layer. A first request from an agent with a long system prompt (pi: about 6,000 tokens) takes about 4–5 minutes; later sessions with the same start resume from a snapshot in a few seconds.
 
 ## Numbers to compare against (measured 2026-12-10; `TASKS.md` has the current ones)
 

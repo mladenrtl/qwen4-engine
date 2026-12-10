@@ -53,8 +53,12 @@ $(BUILD)/ref-render: ref/render.cpp | $(BUILD)
 	c++ -O1 -std=c++17 -I../llama.cpp/common -I../llama.cpp/include -I$(GGML_INC) -I../llama.cpp/vendor -I../llama.cpp/vendor/nlohmann -o $@ $< \
 		-L$(GGML_LIB) -lllama-common -lllama -lggml -lggml-base -Wl,-rpath,$(abspath $(GGML_LIB))
 
+# saving and resuming a sequence gives the same logits; needs the model
+test-snapshot: $(BUILD)/test-snapshot
+	$(BUILD)/test-snapshot $(firstword $(MODEL)) ref/runs/p-long.txt
+
 # end-to-end test of the HTTP server; starts and stops it
 test-server: $(BUILD)/q4e-server
 	python3 tests/test-server.py $(firstword $(MODEL))
 
-.PHONY: test-server
+.PHONY: test-server test-snapshot
