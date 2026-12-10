@@ -85,6 +85,8 @@ The first pi session reads pi's system prompt and tools (about 6,000 tokens), wh
 | 10 GB (default) | 7.4 GiB | 22.8 tok/s | 18.2 tok/s | 9.9 GiB |
 | `--limit 5` | 2.4 GiB | 15.1 tok/s | 11.3 tok/s | 4.9 GiB |
 
+A demo: `examples/unicorn-game.html` is a small browser game that pi wrote on its own, running on this engine and this server.
+
 ## Longer context
 
 The attention cache takes room from the expert cache (24 KB per token of `--ctx`), so a larger context means more SSD reads:
@@ -105,3 +107,11 @@ make test-server MODEL=$M                     # server over HTTP
 ```
 
 `TASKS.md` holds the design decisions and every measurement.
+
+## Acknowledgements
+
+This engine would not exist without [llama.cpp](https://github.com/ggml-org/llama.cpp) and ggml: the model graph, the quantization formats and the tokenizer rules follow them, and every result here was checked against llama.cpp output. Thanks also to Qwen for the model and to Unsloth for the GGUF quantizations. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for what is derived from where.
+
+## License
+
+MIT, see [LICENSE](LICENSE). Parts derived from llama.cpp keep its MIT notice in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). The model weights are not included and have their own license.
