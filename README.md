@@ -10,16 +10,26 @@ The model is 32 GB on disk. Only about 3B parameters are active per token, so th
 | Prompt | 22–25 tok/s | 9.7 tok/s (25-token prompt) |
 | Memory | 9.9 GiB | 17.6 GB |
 
+## Download the model
+
+The engine reads Unsloth's [`UD-Q4_K_S` GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-Q4_K_S): two files, 21.1 GiB and 10.7 GiB, so you need about 32 GiB free on the SSD. With the Hugging Face CLI (`brew install hf` or `pip install -U huggingface_hub`):
+
+```sh
+hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-Q4_K_S/*" --local-dir ~/models/Qwen4-35B-A3B-GGUF
+```
+
+Pick any folder you like. Other quantizations of the same model have not been tested.
+
 ## Build
 
 ```sh
 make
 ```
 
-You need Apple clang and an Apple Silicon Mac, and the `UD-Q4_K_S` GGUF of Qwen4-35B-A3B (two files). Point `M` at the first file, wherever you keep it; the tools find the second file next to it:
+You need Apple clang and an Apple Silicon Mac. Point `M` at the first GGUF file; the tools find the second file next to it:
 
 ```sh
-M=/path/to/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf
+M=~/models/Qwen4-35B-A3B-GGUF/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf   # your download folder
 ```
 
 ## Chat in the terminal
