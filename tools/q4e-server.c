@@ -27,6 +27,7 @@
 #define MAX_BODY    (64 << 20)
 #define MAX_CALLS   32
 #define MAX_STOPS   8
+#define PROMPT_SLICE 256 // prompt tokens per progress line
 
 typedef struct {
     q4e_model *     m;
@@ -446,15 +447,42 @@ static void chat_completions(server * s, int fd, const char * body, size_t body_
     if (n_cached == 0) {
         q4e_ctx_reset(s->c);
     }
+    fprintf(stderr, "request: %d messages, %d tools, prompt %d tokens (%d reused, %d to evaluate)\n", messages->n,
+            tools && tools->type == Q4E_J_ARR ? tools->n : 0, n_prompt, n_cached, todo.n);
     const double t0 = now_s();
     memcpy(s->hist + q4e_n_past(s->c), todo.ids, sizeof(int32_t) * (size_t) todo.n);
-    if (!q4e_eval_batch(s->c, todo.ids, todo.n)) {
-        // a failed evaluation leaves the context unknown
-        q4e_ctx_reset(s->c);
-        respond_error(s, fd, 500, "Internal Server Error", "server_error", "eval_failed", "the model could not evaluate the prompt");
-        q4e_tokens_free(&todo);
-        q4e_json_free(req);
-        return;
+    // evaluated in slices, so a long prompt reports progress and stops when the client leaves
+    for (int done = 0; done < todo.n;) {
+        const int n = todo.n - done < PROMPT_SLICE ? todo.n - done : PROMPT_SLICE;
+        if (!q4e_eval_batch(s->c, todo.ids + done, n)) {
+            // a failed evaluation leaves the context unknown
+            q4e_ctx_reset(s->c);
+            respond_error(s, fd, 500, "Internal Server Error", "server_error", "eval_failed", "the model could not evaluate the prompt");
+            q4e_tokens_free(&todo);
+            q4e_json_free(req);
+            return;
+        }
+        done += n;
+        if (done < todo.n && (quit || client_gone(fd))) {
+            // the context now holds part of a prompt; the next request starts again
+            q4e_ctx_reset(s->c);
+            fprintf(stderr, "prompt stopped at %d/%d tokens: %s\n", done, todo.n, quit ? "server stopping" : "client left");
+            if (quit) {
+                respond_error(s, fd, 503, "Service Unavailable", "server_error", "shutting_down", "the server is stopping");
+            }
+            q4e_tokens_free(&todo);
+            q4e_json_free(req);
+            return;
+        }
+        if (todo.n > PROMPT_SLICE) {
+            const double dt = now_s() - t0, rate = done / (dt > 1e-9 ? dt : 1e-9);
+            const int    left = (int) ((todo.n - done) / rate + 0.5);
+            fprintf(stderr, "prompt %d/%d (%d%%), %.1f tok/s", done, todo.n, 100 * done / todo.n, rate);
+            if (done < todo.n) {
+                fprintf(stderr, ", about %dm%02ds left", left / 60, left % 60);
+            }
+            fprintf(stderr, "\n");
+        }
     }
     const double t1 = now_s();
     const int    n_evaluated = todo.n;
@@ -519,8 +547,9 @@ static void chat_completions(server * s, int fd, const char * body, size_t body_
         }
         stream_text(&r, "reasoning_content", &reasoning, &sent_reasoning, 0);
         stream_text(&r, "content", &content, &sent_content, hold);
-        if (!r.alive || client_gone(fd)) {
-            r.alive = false;
+        if (!r.alive || quit || client_gone(fd)) {
+            // on Ctrl-C the partial answer is still sent, then the server stops
+            r.alive = r.alive && !client_gone(fd);
             break;
         }
     }
