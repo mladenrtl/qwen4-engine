@@ -58,6 +58,26 @@ Decisions (2026-12-09): hard cap 10 GB for the whole process, text chat plus the
   - the chat tool's `--think` mode was run for the first time and works
   - not covered: tool calling, images, prompts with tokens typed as control tokens by the user, contexts beyond 2,750 tokens in a real chat
 - [ ] 4.2 Optional Metal path for the dense layers, sharing the wired slab without copy
+- [x] 4.2a Profile before Metal (2026-12-10): `q4e_ctx_profile` (wall-clock counters per phase in `src/forward.c`, results unchanged) and `build/q4e-gen MODEL PROMPT N --profile`. 2,666-token prompt from a cold cache, then 200 generated tokens, default budget, two runs within 2%:
+
+  | phase, ms per token | prompt | generation | prompt at `--limit 5` |
+  |---|---|---|---|
+  | expert SSD wait | 11.2 (26%) | 11.3 (20%) | 34.4 (51%) |
+  | expert compute | 8.4 (19%) | 10.7 (19%) | 8.6 |
+  | DeltaNet projections | 9.3 (21%) | 10.0 (18%) | 9.1 |
+  | hyper-connections | 5.9 (13%) | 5.9 (11%) | 5.9 |
+  | attention projections | 2.7 (6%) | 2.9 (5%) | |
+  | DeltaNet recurrence | 1.9 (4%) | 2.3 (4%) | |
+  | shared expert | 1.4 (3%) | 1.8 (3%) | |
+  | attention core | 1.3 (3%) | 2.9 (5%) | |
+  | output head | 0 | 4.3 (8%) | |
+  | Engram, router, selection, embedding | 1.5 (3%) | 3.1 (6%) | |
+  | **total** | **43.5 (23.0 tok/s)** | **55.3 (18.0 tok/s)** | **66.8 (15.0 tok/s)** |
+  | of which matrix products | 18.2 (42%) | 24.3 (44%) | 18.0 |
+
+  - the prompt is not purely compute-bound: waiting for expert reads is its largest single part, because a 32-token chunk touches the union of its tokens' experts and the cache starts cold
+  - matrix products, the part a GPU does well, are about 42% of prompt time; with SSD wait fixed at about 11 ms, even free compute would cap the prompt near 90 tok/s, and moving only the matrix products to the GPU would give roughly 1.4-1.5x (estimate)
+  - hyper-connections cost 5.9 ms per token in both phases, more than expected for their size: a CPU optimization candidate
 
 ## Phase 5 - tool calling and serving
 - [x] 5.1 Tool calling in the chat CLI:

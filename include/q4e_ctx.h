@@ -40,6 +40,21 @@ uint64_t      q4e_ctx_bytes(const q4e_ctx * c);
 // the state of the sequence (its n_past tokens, recurrent states, attention cache and logits), to resume it later
 // without evaluating the tokens again; a state is read back only by a context of the same model and the same input mode
 // whose n_ctx holds its tokens. Both return false on any error; after a failed read the context is reset.
+// where the time of q4e_eval / q4e_eval_batch went, in nanoseconds of wall time since the last reset; the phases
+// (embed .. head) do not overlap and add up to about wall; matmul overlaps them: all time in matrix products
+typedef struct {
+    uint64_t tokens, wall;
+    uint64_t embed, ple, hc;
+    uint64_t gdn_proj, gdn_rec;              // Gated DeltaNet layers: projections, and conv + recurrence + norm
+    uint64_t attn_proj, attn_sel, attn_core; // attention layers: projections, sparse block selection, attention itself
+    uint64_t router, expert_wait, expert_compute, shared;
+    uint64_t head;
+    uint64_t matmul;
+} q4e_profile;
+
+void q4e_ctx_profile(const q4e_ctx * c, q4e_profile * out);
+void q4e_ctx_profile_reset(q4e_ctx * c);
+
 bool q4e_ctx_write(const q4e_ctx * c, FILE * f);
 bool q4e_ctx_read(q4e_ctx * c, FILE * f);
 const int32_t * q4e_ctx_tokens(const q4e_ctx * c);

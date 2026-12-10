@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define MAX_HC      8
 #define MAX_PLE     32
@@ -109,7 +110,15 @@ struct q4e_ctx {
     float *          logits;
     expert_scratch * ex;         // [n_threads]
     int              n_threads;
+
+    q4e_profile prof;
 };
+
+static inline uint64_t tnow(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
+    return (uint64_t) ts.tv_sec * 1000000000ull + (uint64_t) ts.tv_nsec;
+}
 
 q4e_ctx_params q4e_ctx_params_default(void) {
     return (q4e_ctx_params) { .n_ctx = 4096, .n_threads = 6, .exact = false, .fine = true };
@@ -254,7 +263,7 @@ static void exact_task(void * vctx, int begin, int end, int thread) {
 }
 
 // y[t] = w x[t] for the T tokens of the chunk, on all threads; x and y are rows of sx and sy floats
-static void mvb(q4e_ctx * c, const wt * w, const float * x, size_t sx, float * y, size_t sy, int T) {
+static void mvb_(q4e_ctx * c, const wt * w, const float * x, size_t sx, float * y, size_t sy, int T) {
     const float *  px[MAX_BATCH];
     const q4e_xq * pq[MAX_BATCH];
     float *        py[MAX_BATCH];
@@ -284,6 +293,12 @@ static void mvb(q4e_ctx * c, const wt * w, const float * x, size_t sx, float * y
             q4e_matmul_mt(c->pool, w->type, w->data, w->cols, w->rows, T, NULL, pq, py);
         }
     }
+}
+
+static void mvb(q4e_ctx * c, const wt * w, const float * x, size_t sx, float * y, size_t sy, int T) {
+    const uint64_t t0 = tnow();
+    mvb_(c, w, x, sx, y, sy, T);
+    c->prof.matmul += tnow() - t0;
 }
 
 //
@@ -400,8 +415,9 @@ static void layer_gdn(q4e_ctx * c, layer_t * l, int T, int il) {
     tap(c, "linear_attn_qkv_mixed", il, c->big, ch);
     tap(c, "z", il, c->big + ch, n_v);
 
-    const float * dt = l->ssm_dt.data;
-    const float * a  = l->ssm_a.data;
+    const uint64_t t_rec = tnow();
+    const float *  dt    = l->ssm_dt.data;
+    const float *  a     = l->ssm_a.data;
     const float * cw = l->conv1d.data;
     const int     nh = c->conv_k - 1;
     for (int t = 0; t < T; t++) {
@@ -453,6 +469,7 @@ static void layer_gdn(q4e_ctx * c, layer_t * l, int T, int il) {
         }
     }
     tap(c, "final_output", il, c->gate, n_v);
+    c->prof.gdn_rec += tnow() - t_rec;
 
     mvb(c, &l->ssm_out, c->gate, (size_t) c->hc_dim, c->blk, (size_t) ne, T);
     tap(c, "linear_attn_out", il, c->blk, ne);
@@ -592,7 +609,9 @@ static void qsa_select(q4e_ctx * c, layer_t * l, int T, int il) {
 static void layer_attn(q4e_ctx * c, layer_t * l, int T, int il) {
     const int dh = c->d_head, kvw = c->n_head_kv * dh, ne = c->n_embd;
 
+    uint64_t t0 = tnow();
     qsa_select(c, l, T, il);
+    c->prof.attn_sel += tnow() - t0;
 
     // the keys and values of the chunk go straight into the cache; a token only reads up to itself
     // computed in c->xn (free between the mix and the next one): the keys of a token, then its values
@@ -618,7 +637,9 @@ static void layer_attn(q4e_ctx * c, layer_t * l, int T, int il) {
     tap(c, "Vcur", il, vc, kvw);
 
     attn_ctx a = { c, l };
+    t0         = tnow();
     q4e_pool_run(c->pool, T * c->n_head, 1, attn_task, &a);
+    c->prof.attn_core += tnow() - t0;
     tap(c, "attn_pregate", il, c->big2, c->n_head * dh);
 
     for (int t = 0; t < T; t++) {
@@ -715,7 +736,8 @@ static void moe_task(void * vctx, int begin, int end, int thread) {
 
 // input c->mixed, output c->blk
 static bool layer_ffn(q4e_ctx * c, layer_t * l, int T, int il) {
-    const int ne = c->n_embd, nx = c->n_expert, nu = c->n_used;
+    const uint64_t t_ffn = tnow();
+    const int      ne = c->n_embd, nx = c->n_expert, nu = c->n_used;
 
     // router: softmax over all experts, the top ones renormalized
     mvb(c, &l->gate_inp, c->mixed, (size_t) ne, c->big, BIG, T);
@@ -776,9 +798,13 @@ static bool layer_ffn(q4e_ctx * c, layer_t * l, int T, int il) {
     }
 
     const uint8_t * slots[256];
+    const uint64_t  t_get  = tnow(), wait0 = q4e_cache_get_stats(c->m->cache).read_ns;
     if (!q4e_cache_get(c->m->cache, il, uid, n_u, slots)) {
         return false;
     }
+    const uint64_t t_comp = tnow(), wait = q4e_cache_get_stats(c->m->cache).read_ns - wait0;
+    c->prof.expert_wait += wait;
+    c->prof.router += (t_get - t_ffn) + (t_comp - t_get - (wait < t_comp - t_get ? wait : t_comp - t_get));
     if (!c->params.exact) {
         for (int t = 0; t < T; t++) {
             q4e_xq_set(&c->xq[t], c->mixed + (size_t) t * ne, ne);
@@ -795,6 +821,9 @@ static bool layer_ffn(q4e_ctx * c, layer_t * l, int T, int il) {
         }
     }
     tap(c, "ffn_moe_out", il, c->blk, ne);
+
+    const uint64_t t_sh = tnow();
+    c->prof.expert_compute += t_sh - t_comp;
 
     // shared expert with its own gate, one value per token
     mvb(c, &l->sh_gate, c->mixed, (size_t) ne, c->big, BIG, T);
@@ -815,6 +844,7 @@ static bool layer_ffn(q4e_ctx * c, layer_t * l, int T, int il) {
         axpy(c->blk + (size_t) t * ne, 1.0f, sh, ne);
     }
     tap(c, "ffn_out", il, c->blk, ne);
+    c->prof.shared += tnow() - t_sh;
     return true;
 }
 
@@ -1233,7 +1263,7 @@ void q4e_ctx_set_tap(q4e_ctx * c, q4e_tap_fn fn, void * user_data) {
 }
 
 // one chunk of at most MAX_BATCH tokens through all layers
-static bool eval_chunk(q4e_ctx * c, const int32_t * tokens, int T, bool want_logits) {
+static bool eval_chunk_(q4e_ctx * c, const int32_t * tokens, int T, bool want_logits) {
     const int ne = c->n_embd, hd = c->hc_dim;
     c->pos0 = c->n_past;
     c->T    = T;
@@ -1246,9 +1276,11 @@ static bool eval_chunk(q4e_ctx * c, const int32_t * tokens, int T, bool want_log
         rows[t]                 = (uint64_t) tokens[t];
         c->tokens[c->pos0 + t] = tokens[t];
     }
+    uint64_t t0 = tnow();
     if (!read_rows(c, c->m->token_embd, rows, T, c->mixed, (size_t) ne, 1)) {
         return false;
     }
+    c->prof.embed += tnow() - t0;
     tap(c, "model.input_embed", -1, c->mixed, ne);
     // the wide residual starts as hc copies of the embedding
     for (int t = 0; t < T; t++) {
@@ -1260,27 +1292,42 @@ static bool eval_chunk(q4e_ctx * c, const int32_t * tokens, int T, bool want_log
     float inject[MAX_BATCH * MAX_HC];
     for (int il = 0; il < c->n_layer; il++) {
         layer_t * l = &c->layers[il];
+        t0          = tnow();
         if (l->ple && !layer_ple(c, l, T, il)) {
             return false;
         }
+        uint64_t t1 = tnow();
+        c->prof.ple += t1 - t0;
         hc_mix(c, &l->hc_attn_norm, &l->hc_attn_down, &l->hc_attn_up, T, inject, il);
+        t0 = tnow();
+        c->prof.hc += t0 - t1;
+        // the projections are what the layer took beyond its timed inner parts
+        const uint64_t inner0 = c->prof.gdn_rec + c->prof.attn_sel + c->prof.attn_core;
         if (l->recr) {
             layer_gdn(c, l, T, il);
         } else {
             layer_attn(c, l, T, il);
         }
+        t1                   = tnow();
+        const uint64_t inner = c->prof.gdn_rec + c->prof.attn_sel + c->prof.attn_core - inner0;
+        *(l->recr ? &c->prof.gdn_proj : &c->prof.attn_proj) += t1 - t0 - inner;
         hc_combine(c, T, inject, il);
 
         hc_mix(c, &l->hc_ffn_norm, &l->hc_ffn_down, &l->hc_ffn_up, T, inject, il);
+        t0 = tnow();
+        c->prof.hc += t0 - t1;
         if (!layer_ffn(c, l, T, il)) {
             return false;
         }
+        t1 = tnow();
         hc_combine(c, T, inject, il);
+        c->prof.hc += tnow() - t1;
         tap(c, "l_last", il, c->res, hd);
     }
     c->n_past += T;
 
     if (want_logits) {
+        t0 = tnow();
         // the final mixer is the output norm; only the last token needs it
         if (T > 1) {
             memmove(c->res, c->res + (size_t) (T - 1) * hd, sizeof(float) * (size_t) hd);
@@ -1289,8 +1336,25 @@ static bool eval_chunk(q4e_ctx * c, const int32_t * tokens, int T, bool want_log
         tap(c, "result_norm", -1, c->mixed, ne);
         mvb(c, &c->output, c->mixed, (size_t) ne, c->logits, (size_t) c->n_vocab, 1);
         tap(c, "result_output", -1, c->logits, c->n_vocab);
+        c->prof.head += tnow() - t0;
     }
     return true;
+}
+
+static bool eval_chunk(q4e_ctx * c, const int32_t * tokens, int T, bool want_logits) {
+    const uint64_t t0 = tnow();
+    const bool     ok = eval_chunk_(c, tokens, T, want_logits);
+    c->prof.wall += tnow() - t0;
+    c->prof.tokens += ok ? (uint64_t) T : 0;
+    return ok;
+}
+
+void q4e_ctx_profile(const q4e_ctx * c, q4e_profile * out) {
+    *out = c->prof;
+}
+
+void q4e_ctx_profile_reset(q4e_ctx * c) {
+    memset(&c->prof, 0, sizeof(c->prof));
 }
 
 bool q4e_eval_batch(q4e_ctx * c, const int32_t * tokens, int n) {

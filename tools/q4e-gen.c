@@ -1,5 +1,5 @@
 // evaluates the prompt tokens of a reference dump, then generates greedily; prints the text and the timings
-// usage: q4e-gen MODEL.gguf PROMPT [n_predict=200] [--ctx N] [--coarse] [--trace FILE] [--limit GIB] [--replay] [--save-tokens FILE]
+// usage: q4e-gen MODEL.gguf PROMPT [n_predict=200] [--ctx N] [--profile] [--coarse] [--trace FILE] [--limit GIB] [--replay] [--save-tokens FILE]
 // PROMPT is a reference dump (its tokens are the prompt) or a text file with the full prompt, control tokens included
 // --save-tokens writes the prompt and the generated tokens as int32, for ref-dump -i
 // --replay: afterwards feeds the generated tokens again on a new context, in chunks of 1, 2, 4 and 8, to time chunked evaluation
@@ -46,19 +46,48 @@ static void print_token(const q4e_kv * kv, const uint8_t ** index, int32_t id) {
     (void) kv;
 }
 
+// one table of where the time of a phase went
+static void print_profile(const char * what, const q4e_profile * p) {
+    if (!p->tokens) {
+        return;
+    }
+    const struct {
+        const char * name;
+        uint64_t     ns;
+    } rows[] = {
+        { "token embedding (SSD)", p->embed },  { "Engram rows + conv", p->ple },      { "hyper-connections", p->hc },
+        { "DeltaNet projections", p->gdn_proj }, { "DeltaNet recurrence", p->gdn_rec }, { "attention projections", p->attn_proj },
+        { "sparse block selection", p->attn_sel }, { "attention core", p->attn_core }, { "router + bookkeeping", p->router },
+        { "expert SSD wait", p->expert_wait },  { "expert compute", p->expert_compute }, { "shared expert", p->shared },
+        { "output head", p->head },
+    };
+    const double n   = (double) p->tokens, wall = (double) p->wall;
+    uint64_t     sum = 0;
+    printf("\n%s: %llu tokens, %.2f ms/token\n", what, (unsigned long long) p->tokens, wall / 1e6 / n);
+    printf("  %-24s %9s %7s\n", "phase", "ms/token", "share");
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        printf("  %-24s %9.2f %6.1f%%\n", rows[i].name, rows[i].ns / 1e6 / n, 100.0 * rows[i].ns / wall);
+        sum += rows[i].ns;
+    }
+    printf("  %-24s %9.2f %6.1f%%\n", "other", (wall - (double) sum) / 1e6 / n, 100.0 * (wall - (double) sum) / wall);
+    printf("  %-24s %9.2f %6.1f%%  (overlaps the phases above)\n", "all matrix products", p->matmul / 1e6 / n, 100.0 * p->matmul / wall);
+}
+
 int main(int argc, char ** argv) {
     if (argc < 3) {
-        fprintf(stderr, "usage: %s MODEL.gguf DUMP.bin [n_predict] [--ctx N] [--coarse] [--trace FILE] [--limit GIB]\n", argv[0]);
+        fprintf(stderr, "usage: %s MODEL.gguf DUMP.bin [n_predict] [--ctx N] [--profile] [--coarse] [--trace FILE] [--limit GIB]\n", argv[0]);
         return 1;
     }
     q4e_params     mp = q4e_params_default();
     q4e_ctx_params cp = q4e_ctx_params_default();
     int            n_predict = 200;
-    bool           replay = false;
+    bool           replay = false, profile = false;
     const char *   save_path = NULL;
     for (int i = 3; i < argc; i++) {
         if (strcmp(argv[i], "--replay") == 0) {
             replay = true;
+        } else if (strcmp(argv[i], "--profile") == 0) {
+            profile = true;
         } else if (strcmp(argv[i], "--coarse") == 0) {
             cp.fine = false;
         } else if (strcmp(argv[i], "--save-tokens") == 0 && i + 1 < argc) {
@@ -137,6 +166,8 @@ int main(int argc, char ** argv) {
         p += 8 + len;
     }
 
+    q4e_profile prof_prompt, prof_gen;
+    q4e_ctx_profile_reset(c);
     double t0 = now_s();
     if (!q4e_eval_batch(c, prompt, n_prompt)) {
         fprintf(stderr, "eval failed\n");
@@ -144,6 +175,8 @@ int main(int argc, char ** argv) {
     }
     double          t1 = now_s();
     q4e_cache_stats s1 = q4e_cache_get_stats(m->cache);
+    q4e_ctx_profile(c, &prof_prompt);
+    q4e_ctx_profile_reset(c);
     int             n_gen = 0;
     static int32_t  gen[4096];
     for (; n_gen < n_predict && q4e_n_past(c) < cp.n_ctx; n_gen++) {
@@ -169,6 +202,7 @@ int main(int argc, char ** argv) {
     }
     double          t2 = now_s();
     q4e_cache_stats s2 = q4e_cache_get_stats(m->cache);
+    q4e_ctx_profile(c, &prof_gen);
     struct rusage   ru;
     getrusage(RUSAGE_SELF, &ru);
     const uint64_t h = s2.hits - s1.hits, mi = s2.misses - s1.misses;
@@ -177,6 +211,10 @@ int main(int argc, char ** argv) {
         printf("generation: %d tokens, %.1f ms/token (%.1f tok/s), expert hits %.1f%%, %.1f misses/token, read wait %.1f ms/token\n", n_gen,
                (t2 - t1) * 1e3 / n_gen, n_gen / (t2 - t1), 100.0 * (double) h / (double) (h + mi + 1), (double) mi / n_gen,
                (double) (s2.read_ns - s1.read_ns) / 1e6 / n_gen);
+    }
+    if (profile) {
+        print_profile("prompt profile", &prof_prompt);
+        print_profile("generation profile", &prof_gen);
     }
     printf("inputs: %s; cache %.2f GiB; peak resident %.2f GiB\n", cp.fine ? "15 bit" : "8 bit", q4e_cache_bytes(m->cache) / 1073741824.0,
            ru.ru_maxrss / 1073741824.0);
