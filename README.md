@@ -76,6 +76,15 @@ pi --provider my-provider --model qwen4 --thinking off
 
 The first request of each pi session reads about 4,200 tokens of system prompt and tools, which takes about 3.5 minutes. After that, each turn only reads the new messages.
 
+## Less memory
+
+`--limit GB` sets the memory budget (default 10) for every tool. About 2.5 GiB is fixed (dense weights and buffers); the rest goes to the expert cache, so a smaller budget means more SSD reads:
+
+| Budget | Expert cache | Prompt | Generation | Peak memory |
+|---|---|---|---|---|
+| 10 GB (default) | 7.4 GiB | 22.8 tok/s | 18.2 tok/s | 9.9 GiB |
+| `--limit 5` | 2.4 GiB | 15.1 tok/s | 11.3 tok/s | 4.9 GiB |
+
 ## Longer context
 
 The attention cache takes room from the expert cache (24 KB per token of `--ctx`), so a larger context means more SSD reads:

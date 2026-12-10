@@ -87,6 +87,7 @@ Decisions (2026-12-09): hard cap 10 GB for the whole process, text chat plus the
   | default context, 10 GB | 7.40 GiB | 22.8 | 18.2 | 94.2% | 11.1 ms | 9.92 GiB |
   | `--ctx 131072`, 10 GB | 4.50 GiB | 14.5 | 14.8 | 86.3% | 23.5 ms | 8.86 GiB |
   | `--ctx 131072 --limit 13` | 7.50 GiB | 23.0 | 16.3 | 94.4% | 10.9 ms | 11.59 GiB |
+  | default context, `--limit 5` | 2.40 GiB | 15.1 | 11.3 | 72.7% | 41.1 ms | 4.91 GiB |
 
   - `--limit 13` gives 128K the same cache and hit rate as the default, but it is above the 10 GB cap
   - generation at 128K with 13 GB is still 6 ms/token slower than the default with the same read wait, so something in compute grows with `n_ctx`, not with the tokens used; not investigated (one run each, so part may be noise)

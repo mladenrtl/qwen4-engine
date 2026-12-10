@@ -45,6 +45,7 @@ build/q4e-server <file1> [--port 18081] [--ctx 32768] [--limit GB] [--api-key KE
 build/q4e-gen <file1> <dump-or-text-file> <n>      # benchmark generation
 ```
 
+- `--limit GB` lowers the budget: about 2.5 GiB is fixed and the rest is expert cache; `--limit 5` gives 11.3 tok/s generation at 4.9 GiB peak (task 5.3).
 - Contexts up to about 40K tokens fit the 10 GB cap. `--ctx 65536` shrinks the expert cache to 6.0 GiB; `--ctx 131072` within 10 GB runs at about 15 tok/s; `--limit 13` restores normal prompt speed and 16 tok/s generation but goes over the 10 GB cap, and a context filled toward 128K has not been tested (task 5.3).
 - pi agent: start the server with `--port 18081`, then `pi --provider <name> --model <id> --thinking off`, with the provider name and model id from the user's pi config (CLAUDE.local.md has this machine's). The server ignores the model id.
 - `~/.pi/agent/models.json` holds plaintext API keys. Never print it whole; read only ids and base URLs with `jq`.
