@@ -11,3 +11,4 @@ ref/runs/*
 ref/runs/cases/*
 !ref/runs/cases/*.txt
 CLAUDE.local.md
+snippets-logs.log
