@@ -19,7 +19,8 @@ typedef struct {
 typedef struct {
     uint64_t hits;
     uint64_t misses;
-    uint64_t evictions;
+    uint64_t evictions;   // experts dropped by the clock
+    uint64_t ring_reuse;  // stream-ring slots overwritten (long prompt chunks, see q4e_cache_start)
     uint64_t read_bytes;
     uint64_t read_ns; // wall time spent waiting for the reads (not reads that ran during other work)
 } q4e_cache_stats;
@@ -39,10 +40,17 @@ bool q4e_cache_get(q4e_cache * c, int layer, const int32_t * ids, int n, const u
 // the same in two steps, to compute with the cached experts while the missing ones are read: start gives the slots
 // at once and, if fresh is not NULL, marks in fresh[i] the experts whose slots are still being filled; finish waits
 // for those reads (a slot marked fresh may not be read before it returns true); one request at a time
-bool q4e_cache_start(q4e_cache * c, int layer, const int32_t * ids, int n, const uint8_t ** out, bool * fresh);
+// stream: the request is one of a series that uses nearly every expert of every layer (a long prompt chunk), a cycle in which
+// any eviction drops what is needed next; then each layer keeps a fixed share of residents and the other missing experts
+// go through a ring of slots at the end of the pool, so the residents stay
+bool q4e_cache_start(q4e_cache * c, int layer, const int32_t * ids, int n, const uint8_t ** out, bool * fresh, bool stream);
 bool q4e_cache_finish(q4e_cache * c);
 
 const q4e_cache_layer * q4e_cache_layer_info(const q4e_cache * c, int layer);
 q4e_cache_stats         q4e_cache_get_stats(const q4e_cache * c);
 size_t                  q4e_cache_bytes(const q4e_cache * c);  // size of the wired block
+const uint8_t *         q4e_cache_slab(const q4e_cache * c);   // its start: every slot lies in it
+
+// for tests: the next request's reads fail as if the disk returned an error
+void q4e_cache_fail_next(q4e_cache * c);
 int32_t                 q4e_cache_n_slots(const q4e_cache * c); // over all pools

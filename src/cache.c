@@ -27,6 +27,11 @@ typedef struct {
     int32_t   n_slots;
     int32_t   n_used;
     int32_t   hand;
+    int32_t   n_stream; // the last n_stream slots: the ring of a request in stream mode (see q4e_cache_start)
+    int32_t   ring;     // next ring slot, from 0
+    int32_t   quota;    // residents per layer in stream mode
+    int32_t   n_layers; // of the pool
+    int32_t   n_expert; // most experts of a layer of the pool
     uint8_t * slab;
     slot_t *  slots;
 } pool_t;
@@ -43,7 +48,8 @@ struct q4e_cache {
     int               n_layers;
     q4e_cache_layer * layers;
     int *             layer_pool;
-    int32_t **        map; // map[layer][expert] is the slot, -1 if not cached
+    int32_t **        map;   // map[layer][expert] is the slot, -1 if not cached
+    int32_t *         n_res; // mapped experts per layer
     pool_t            pools[MAX_POOLS];
     int               n_pools;
     uint8_t *         slab;
@@ -67,6 +73,7 @@ struct q4e_cache {
     int             n_active;
     bool            stop;
     int             pend_layer; // layer of the request whose reads are running, -1 if none
+    bool            fail_next;  // tests: the next request's reads fail
 };
 
 static uint64_t now_ns(void) {
@@ -162,10 +169,27 @@ static bool wait_jobs(q4e_cache * c) {
     return !atomic_load(&c->io_error);
 }
 
+// frees a slot for reuse: the expert in it, if any, is no longer cached
+static void unmap(q4e_cache * c, slot_t * slot, bool ring) {
+    if (slot->layer >= 0) {
+        c->map[slot->layer][slot->expert] = -1;
+        c->n_res[slot->layer]--;
+        *(ring ? &c->stats.ring_reuse : &c->stats.evictions) += 1;
+        slot->layer = -1;
+    }
+}
+
 // clock with a use counter: a slot is evicted when the hand finds its counter at zero
 static int32_t alloc_slot(q4e_cache * c, pool_t * p) {
-    if (p->n_used < p->n_slots) {
-        return p->n_used++;
+    // slots never handed out by the clock; the stream ring may have filled some of them
+    while (p->n_used < p->n_slots) {
+        const int32_t s    = p->n_used++;
+        slot_t *      slot = &p->slots[s];
+        if (slot->layer >= 0 && slot->epoch == c->epoch) {
+            continue;
+        }
+        unmap(c, slot, false);
+        return s;
     }
     for (int64_t step = 0; step < (int64_t) p->n_slots * (MAX_FREQ + 2); step++) {
         int32_t  s    = p->hand;
@@ -175,13 +199,25 @@ static int32_t alloc_slot(q4e_cache * c, pool_t * p) {
             continue;
         }
         if (slot->freq == 0) {
-            if (slot->layer >= 0) {
-                c->map[slot->layer][slot->expert] = -1;
-                c->stats.evictions++;
-            }
+            unmap(c, slot, false);
             return s;
         }
         slot->freq--;
+    }
+    return -1;
+}
+
+// the next slot of the pool's stream ring that the current request does not use, or -1
+static int32_t ring_slot(q4e_cache * c, pool_t * p) {
+    for (int32_t i = 0; i < p->n_stream; i++) {
+        const int32_t s    = p->n_slots - p->n_stream + p->ring;
+        slot_t *      slot = &p->slots[s];
+        p->ring            = (p->ring + 1) % p->n_stream;
+        if (slot->layer >= 0 && slot->epoch == c->epoch) {
+            continue;
+        }
+        unmap(c, slot, true);
+        return s;
     }
     return -1;
 }
@@ -199,7 +235,8 @@ q4e_cache * q4e_cache_create(const q4e_cache_layer * layers, int n_layers, size_
     c->layers     = malloc(sizeof(*layers) * (size_t) n_layers);
     c->layer_pool = malloc(sizeof(int) * (size_t) n_layers);
     c->map        = calloc((size_t) n_layers, sizeof(*c->map));
-    if (!c->layers || !c->layer_pool || !c->map) {
+    c->n_res      = calloc((size_t) n_layers, sizeof(int32_t));
+    if (!c->layers || !c->layer_pool || !c->map || !c->n_res) {
         q4e_cache_free(c);
         return NULL;
     }
@@ -236,6 +273,8 @@ q4e_cache * q4e_cache_create(const q4e_cache_layer * layers, int n_layers, size_
         }
         pool->host_bytes += (uint64_t) size * (uint64_t) l->n_expert;
         host_total       += (uint64_t) size * (uint64_t) l->n_expert;
+        pool->n_layers++;
+        pool->n_expert = l->n_expert > pool->n_expert ? l->n_expert : pool->n_expert;
         c->layer_pool[il] = ip;
         c->map[il]        = malloc(sizeof(int32_t) * (size_t) l->n_expert);
         if (!c->map[il]) {
@@ -258,6 +297,12 @@ q4e_cache * q4e_cache_create(const q4e_cache_layer * layers, int n_layers, size_
         pool_t * pool = &c->pools[ip];
         pool->n_slots = (int32_t) ((double) max_bytes * ((double) pool->host_bytes / (double) host_total) / (double) pool->slot_bytes);
         c->slab_bytes += (size_t) pool->n_slots * pool->slot_bytes;
+        // the ring holds what a layer misses beyond its residents: n_stream >= n_expert - quota, quota = (n_slots - n_stream) / n_layers
+        while (pool->n_stream < pool->n_slots / 2 &&
+               pool->n_stream < pool->n_expert - (pool->n_slots - pool->n_stream) / pool->n_layers) {
+            pool->n_stream++;
+        }
+        pool->quota = (pool->n_slots - pool->n_stream) / pool->n_layers;
     }
     if (c->slab_bytes == 0) {
         q4e_cache_free(c);
@@ -338,6 +383,7 @@ void q4e_cache_free(q4e_cache * c) {
         }
     }
     free(c->map);
+    free(c->n_res);
     free(c->layers);
     free(c->layer_pool);
     free(c->jobs);
@@ -355,12 +401,13 @@ static void drop_jobs(q4e_cache * c, int layer) {
     for (int i = 0; i < c->n_jobs; i += Q4E_EXPERT_PARTS) {
         int32_t s = map[c->jobs[i].expert];
         map[c->jobs[i].expert] = -1;
+        c->n_res[layer]--;
         pool->slots[s] = (slot_t) { -1, -1, 0, 0 };
     }
     c->n_jobs = 0;
 }
 
-bool q4e_cache_start(q4e_cache * c, int layer, const int32_t * ids, int n, const uint8_t ** out, bool * fresh) {
+bool q4e_cache_start(q4e_cache * c, int layer, const int32_t * ids, int n, const uint8_t ** out, bool * fresh, bool stream) {
     if (layer < 0 || layer >= c->n_layers || c->pend_layer >= 0) {
         return false;
     }
@@ -393,13 +440,25 @@ bool q4e_cache_start(q4e_cache * c, int layer, const int32_t * ids, int n, const
                 fresh[i] = false;
             }
         } else {
-            s = alloc_slot(c, pool);
+            s = -1;
+            if (stream) {
+                // a resident while the layer is under its share and never-used slots remain, else a ring slot
+                if (c->n_res[layer] < pool->quota && pool->n_used < pool->n_slots - pool->n_stream) {
+                    s = alloc_slot(c, pool);
+                } else {
+                    s = ring_slot(c, pool);
+                }
+            }
+            if (s < 0) {
+                s = alloc_slot(c, pool);
+            }
             if (s < 0 || c->n_jobs + Q4E_EXPERT_PARTS > c->jobs_cap) {
                 ok = false;
                 break;
             }
             pool->slots[s] = (slot_t) { layer, e, 1, c->epoch };
             map[e]         = s;
+            c->n_res[layer]++;
             for (int p = 0; p < Q4E_EXPERT_PARTS; p++) {
                 c->jobs[c->n_jobs++] = (job_t) { layer, e, p, pool->slab + (size_t) s * pool->slot_bytes };
             }
@@ -426,7 +485,10 @@ bool q4e_cache_finish(q4e_cache * c) {
     }
     const int layer = c->pend_layer;
     c->pend_layer   = -1;
-    if (!wait_jobs(c)) {
+    // a test can make the next request with reads fail, as after a disk error
+    const bool fail = c->fail_next && c->n_jobs > 0;
+    if (!wait_jobs(c) || fail) {
+        c->fail_next = c->fail_next && !fail;
         drop_jobs(c, layer);
         return false;
     }
@@ -434,7 +496,7 @@ bool q4e_cache_finish(q4e_cache * c) {
 }
 
 bool q4e_cache_get(q4e_cache * c, int layer, const int32_t * ids, int n, const uint8_t ** out) {
-    return q4e_cache_start(c, layer, ids, n, out, NULL) && q4e_cache_finish(c);
+    return q4e_cache_start(c, layer, ids, n, out, NULL, false) && q4e_cache_finish(c);
 }
 
 const q4e_cache_layer * q4e_cache_layer_info(const q4e_cache * c, int layer) {
@@ -443,6 +505,14 @@ const q4e_cache_layer * q4e_cache_layer_info(const q4e_cache * c, int layer) {
 
 q4e_cache_stats q4e_cache_get_stats(const q4e_cache * c) {
     return c->stats;
+}
+
+void q4e_cache_fail_next(q4e_cache * c) {
+    c->fail_next = true;
+}
+
+const uint8_t * q4e_cache_slab(const q4e_cache * c) {
+    return c->slab;
 }
 
 size_t q4e_cache_bytes(const q4e_cache * c) {

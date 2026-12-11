@@ -1,5 +1,5 @@
 // evaluates the prompt tokens of a reference dump, then generates greedily; prints the text and the timings
-// usage: q4e-gen MODEL.gguf PROMPT [n_predict=200] [--ctx N] [--profile] [--coarse] [--trace FILE] [--limit GIB] [--replay] [--save-tokens FILE]
+// usage: q4e-gen MODEL.gguf PROMPT [n_predict=200] [--ctx N] [--profile] [--coarse] [--no-gpu] [--trace FILE] [--limit GIB] [--replay] [--save-tokens FILE]
 // PROMPT is a reference dump (its tokens are the prompt) or a text file with the full prompt, control tokens included
 // --save-tokens writes the prompt and the generated tokens as int32, for ref-dump -i
 // --replay: afterwards feeds the generated tokens again on a new context, in chunks of 1, 2, 4 and 8, to time chunked evaluation
@@ -75,7 +75,7 @@ static void print_profile(const char * what, const q4e_profile * p) {
 
 int main(int argc, char ** argv) {
     if (argc < 3) {
-        fprintf(stderr, "usage: %s MODEL.gguf DUMP.bin [n_predict] [--ctx N] [--profile] [--coarse] [--trace FILE] [--limit GIB]\n", argv[0]);
+        fprintf(stderr, "usage: %s MODEL.gguf DUMP.bin [n_predict] [--ctx N] [--profile] [--coarse] [--no-gpu] [--trace FILE] [--limit GIB]\n", argv[0]);
         return 1;
     }
     q4e_params     mp = q4e_params_default();
@@ -90,6 +90,8 @@ int main(int argc, char ** argv) {
             profile = true;
         } else if (strcmp(argv[i], "--coarse") == 0) {
             cp.fine = false;
+        } else if (strcmp(argv[i], "--no-gpu") == 0) {
+            mp.gpu = false;
         } else if (strcmp(argv[i], "--save-tokens") == 0 && i + 1 < argc) {
             save_path = argv[++i];
         } else if (strcmp(argv[i], "--trace") == 0 && i + 1 < argc) {
@@ -168,6 +170,7 @@ int main(int argc, char ** argv) {
 
     q4e_profile prof_prompt, prof_gen;
     q4e_ctx_profile_reset(c);
+    const q4e_cache_stats s0 = q4e_cache_get_stats(m->cache);
     double t0 = now_s();
     if (!q4e_eval_batch(c, prompt, n_prompt)) {
         fprintf(stderr, "eval failed\n");
@@ -206,7 +209,8 @@ int main(int argc, char ** argv) {
     struct rusage   ru;
     getrusage(RUSAGE_SELF, &ru);
     const uint64_t h = s2.hits - s1.hits, mi = s2.misses - s1.misses;
-    printf("\n\nprompt: %d tokens, %.1f ms/token (%.1f tok/s)\n", n_prompt, (t1 - t0) * 1e3 / n_prompt, n_prompt / (t1 - t0));
+    printf("\n\nprompt: %d tokens, %.1f ms/token (%.1f tok/s), expert hits %.1f%%\n", n_prompt, (t1 - t0) * 1e3 / n_prompt, n_prompt / (t1 - t0),
+           100.0 * (double) (s1.hits - s0.hits) / (double) (s1.hits - s0.hits + s1.misses - s0.misses + 1));
     if (n_gen > 0) {
         printf("generation: %d tokens, %.1f ms/token (%.1f tok/s), expert hits %.1f%%, %.1f misses/token, read wait %.1f ms/token\n", n_gen,
                (t2 - t1) * 1e3 / n_gen, n_gen / (t2 - t1), 100.0 * (double) h / (double) (h + mi + 1), (double) mi / n_gen,

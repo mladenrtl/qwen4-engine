@@ -25,8 +25,8 @@ Tools take the first file; the second is found next to it. Loading takes a few s
 ## Build and test
 
 ```
-make                                   # build/libq4e.a and the tools
-make test MODEL="<file1> <file2>"      # decoders, kernels, tokenizer, chat format
+make                                   # build/libq4e.a and the tools; make METAL=0 builds without the GPU path
+make test MODEL="<file1> <file2>"      # decoders, kernels, GPU kernels, tokenizer, chat format (plain make does not rebuild build/test-*)
 make test-server MODEL=<file1>         # starts the server and runs tests/test-server.py
 make test-snapshot MODEL=<file1>       # a resumed sequence gives bit-for-bit the same logits
 make build/ref-dump build/ref-render   # llama.cpp reference tools (need ref/llama-build)
@@ -35,8 +35,11 @@ make build/ref-dump build/ref-render   # llama.cpp reference tools (need ref/lla
 Forward-pass checks against llama.cpp dumps (the dumps in `ref/runs/*.bin` are not in git; recreate them with `build/ref-dump`):
 
 ```
-build/test-forward <file1> ref/runs/short-metal.bin [--layers] [--exact|--coarse] [--batch]
+build/test-forward <file1> ref/runs/short-metal.bin [--layers] [--exact|--coarse] [--batch] [--no-gpu]
+build/test-forward <file1> ref/runs/long-logits.bin --gap 100 [--no-gpu]   # GPU path: positions 100 tokens apart
 ```
+
+GPU checks: `build/test-metal <file1>` (every kernel against an exact product, tile edges, large inputs, repeat runs, buffer reuse). Run it, and a long prompt through `build/q4e-gen`, with `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1` after any shader change: Metal then checks every GPU memory access.
 
 ## Run
 
@@ -46,7 +49,7 @@ build/q4e-server <file1> [--port 18081] [--ctx 32768] [--limit GB] [--api-key KE
 build/q4e-gen <file1> <dump-or-text-file> <n>      # benchmark generation
 ```
 
-- `--limit GB` lowers the budget: about 2.5 GiB is fixed and the rest is expert cache; `--limit 5` gives 11.3 tok/s generation at 4.9 GiB peak (task 5.3).
+- `--limit GB` lowers the budget: about 2.5 GiB is fixed (about 2.8 with the GPU) and the rest is expert cache; `--limit 5` gives prompts at 46 tok/s and generation at 10.4 tok/s with the GPU, 15 and 11.9 tok/s with `--no-gpu`, at 4.9 GiB peak (tasks 5.3 and 4.2).
 - Contexts up to about 40K tokens fit the 10 GB cap. `--ctx 65536` shrinks the expert cache to 6.0 GiB; `--ctx 131072` within 10 GB runs at about 15 tok/s; `--limit 13` restores normal prompt speed and 16 tok/s generation but goes over the 10 GB cap, and a context filled toward 128K has not been tested (task 5.3).
 - pi agent: start the server with `--port 18081`, then `pi --provider <name> --model <id> --thinking off`, with the provider name and model id from the user's pi config (CLAUDE.local.md has this machine's). The server ignores the model id.
 - `~/.pi/agent/models.json` holds plaintext API keys. Never print it whole; read only ids and base URLs with `jq`.
@@ -76,9 +79,10 @@ build/q4e-gen <file1> <dump-or-text-file> <n>      # benchmark generation
 - **The engine cannot rewind.** The Gated DeltaNet layers keep recurrent state, so a changed prompt prefix means `q4e_ctx_reset` and a full re-evaluation. The server reuses context when the new request extends its last answer, or resumes from a saved snapshot (`q4e_ctx_write` / `q4e_ctx_read`, task 5.6) that matches the start of the prompt. Any new state in `q4e_ctx` must be added to the snapshot format, or resumed sequences silently differ; `build/test-snapshot` checks that the logits stay bit for bit equal.
 - **Tokenize the whole prompt in one pass.** Tokenizing pieces separately changes token boundaries. User text is protected from being read as control tokens with `q4e_tokenize_ranges`.
 - **The tool-call parser returns only complete, well-formed calls** and never reads structure inside parameter values. Calls in a cut-off answer or inside reasoning are not run.
+- **The GPU path (Metal, `src/metal.m`, `src/metal/kernels.metal`) changes chunking.** With a GPU, prompts run in chunks of 512 tokens and matrix products with 16 or more inputs go to the GPU, the experts too, straight from the cache slots (`q4e_metal_moe`); long chunks put the expert cache in stream mode (`q4e_cache_start(..., stream)`); with `--no-gpu`, `--exact` or `make METAL=0` everything stays on the CPU in chunks of 32. GPU results are close to the CPU path but not bit-identical: weights and inputs pass through half precision (an input row above 2^14 is scaled by a power of two first), so a chunk split that sends a piece of fewer than 16 tokens to the CPU changes the numbers slightly (up to about 0.1 nats of KL, the same noise as between implementations). Memory the GPU uses must be registered with `q4e_metal_register` and unregistered before it is freed.
 - **The MTP head (layer 40) is not implemented** and gets no cache slots; it measured break-even and was skipped.
 - **Cache size matters, the eviction rule does not.** Clock eviction is about as good as LRU here; see task 1.5 before trying another rule.
-- Prompt evaluation runs in chunks of 32 tokens, layer by layer. A first request from an agent with a long system prompt (pi: about 6,000 tokens) takes about 4–5 minutes; later sessions with the same start resume from a snapshot in a few seconds.
+- Prompt evaluation runs in chunks, layer by layer: 512 tokens with the GPU, 32 without. A first request from an agent with a long system prompt (pi: about 6,000 tokens) takes about 4–5 minutes; later sessions with the same start resume from a snapshot in a few seconds.
 
 ## Numbers to compare against (measured 2026-12-10; `TASKS.md` has the current ones)
 
