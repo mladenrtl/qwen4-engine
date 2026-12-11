@@ -1,0 +1,232 @@
+// GPU kernels for prompt evaluation
+//
+// The matrix product and the block decoders are adapted from ggml's Metal kernels
+// (ggml/src/ggml-metal/kernels/mul_mm.metal, dequantize.h, common.h), MIT license,
+// Copyright (c) 2023-2026 The ggml authors; see THIRD_PARTY_NOTICES.md.
+// Changes: only the weight types this model uses, plain strides instead of ggml tensor shapes,
+// an output row stride, and bounds checks chosen at run time.
+
+#include <metal_stdlib>
+using namespace metal;
+
+#define FOR_UNROLL(x) _Pragma("clang loop unroll(full)") for (x)
+
+typedef matrix<bfloat, 4, 4> bfloat4x4;
+
+constexpr constant static float kvalues_iq4nl_f[16] = {
+    -127.f, -104.f, -83.f, -65.f, -49.f, -35.f, -22.f, -10.f, 1.f, 13.f, 25.f, 38.f, 53.f, 69.f, 89.f, 113.f
+};
+
+// the blocks, as in the GGUF file
+typedef struct { half d; int8_t qs[32]; } block_q8_0;
+typedef struct { half d; half dmin; uint8_t scales[12]; uint8_t qs[128]; } block_q4_K;
+typedef struct { half d; half dmin; uint8_t scales[12]; uint8_t qh[32]; uint8_t qs[128]; } block_q5_K;
+typedef struct { half d; uint16_t scales_h; uint8_t scales_l[4]; uint8_t qs[128]; } block_iq4_xs;
+
+// each call decodes 16 weights: chunk il of a block
+void dequantize_bf16(device const bfloat4x4 * src, short il, thread half4x4 & reg) {
+    reg = (half4x4)(float4x4)(*src);
+}
+
+void dequantize_q8_0(device const block_q8_0 * xb, short il, thread half4x4 & reg) {
+    device const packed_char4 * qs = (device const packed_char4 *) xb->qs;
+    const float d = xb->d;
+    float4x4 reg_f;
+    for (int i = 0; i < 4; ++i) {
+        reg_f[i] = float4(qs[4*il + i]) * d;
+    }
+    reg = (half4x4) reg_f;
+}
+
+static inline uchar2 get_scale_min_k4_just2(int j, int k, device const uchar * q) {
+    return j < 4 ? uchar2{uchar(q[j+0+k] & 63), uchar(q[j+4+k] & 63)}
+                 : uchar2{uchar((q[j+4+k] & 0xF) | ((q[j-4+k] & 0xc0) >> 2)), uchar((q[j+4+k] >> 4) | ((q[j-0+k] & 0xc0) >> 2))};
+}
+
+void dequantize_q4_K(device const block_q4_K * xb, short il, thread half4x4 & reg) {
+    device const uchar * q = xb->qs;
+    short is = (il/4) * 2;
+    q = q + (il/4) * 32 + 16 * (il&1);
+    il = il & 3;
+    const uchar2 sc = get_scale_min_k4_just2(is, il/2, xb->scales);
+    const float d   = il < 2 ? (float) xb->d : (float) xb->d / 16.f; // ggml divides in half precision, which loses small scales
+    const float min = xb->dmin;
+    const float dl = d * sc[0];
+    const float ml = min * sc[1];
+    const ushort mask = il < 2 ? 0x0F : 0xF0;
+    for (int i = 0; i < 16; ++i) {
+        reg[i/4][i%4] = (half) (dl * (q[i] & mask) - ml);
+    }
+}
+
+void dequantize_q5_K(device const block_q5_K * xb, short il, thread half4x4 & reg) {
+    device const uint8_t * q  = xb->qs;
+    device const uint8_t * qh = xb->qh;
+    short is = (il/4) * 2;
+    q  = q + 32 * (il/4) + 16 * (il&1);
+    qh = qh + 16 * (il&1);
+    uint8_t ul = 1 << (il/2);
+    il = il & 3;
+    const uchar2 sc = get_scale_min_k4_just2(is, il/2, xb->scales);
+    const float d = il < 2 ? xb->d : xb->d / 16.f;
+    const float min = xb->dmin;
+    const float dl = d * sc[0];
+    const float ml = min * sc[1];
+    const ushort mask  = il<2 ? 0x0F : 0xF0;
+    const float qh_val = il<2 ? 16.f : 256.f;
+    for (int i = 0; i < 16; ++i) {
+        reg[i/4][i%4] = (half) (dl * ((q[i] & mask) + (qh[i] & ul ? qh_val : 0)) - ml);
+    }
+}
+
+void dequantize_iq4_xs(device const block_iq4_xs * xb, short il, thread half4x4 & reg) {
+    const int ib32 = il/2;
+    il = il%2;
+    device const uint32_t * q4 = (device const uint32_t *)xb->qs + 4*ib32;
+    const int ls = ((xb->scales_l[ib32/2] >> 4*(ib32%2)) & 0xf) | (((xb->scales_h >> 2*ib32) & 3) << 4);
+    const float d = (float)xb->d * (ls - 32);
+    uint32_t aux32;
+    thread const uint8_t * q8 = (thread const uint8_t *)&aux32;
+    for (int i = 0; i < 4; ++i) {
+        aux32 = (q4[i] >> 4*il) & 0x0f0f0f0f;
+        reg[i][0] = (half) (d * kvalues_iq4nl_f[q8[0]]);
+        reg[i][1] = (half) (d * kvalues_iq4nl_f[q8[1]]);
+        reg[i][2] = (half) (d * kvalues_iq4nl_f[q8[2]]);
+        reg[i][3] = (half) (d * kvalues_iq4nl_f[q8[3]]);
+    }
+}
+
+// y[t][r] = dot(row r of w, x[t]) for rows < n_rows, inputs t < n_in
+typedef struct {
+    int32_t  n_cols;   // a multiple of 32
+    int32_t  n_rows;
+    int32_t  n_in;
+    uint64_t row_bytes;
+    uint64_t x_stride; // bytes between inputs
+    uint64_t y_stride; // floats between outputs
+} q4e_mm_args;
+
+// one threadgroup of 4 simdgroups computes 64 rows x 32 inputs; weights and inputs go through half precision,
+// the sums are float
+template<typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread half4x4 &)>
+kernel void q4e_mm(
+        constant q4e_mm_args & args,
+        device const char * src0,
+        device const char * src1,
+        device       float * dst,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    constexpr int NR0 = 64;
+    constexpr int NR1 = 32;
+    constexpr int NK  = 32;
+    constexpr int NL0 = NK/16;
+    constexpr int NL1 = NK/8;
+
+    threadgroup half * sa = (threadgroup half *)(shmem);
+    threadgroup half * sb = (threadgroup half *)(shmem + NR0*NK*sizeof(half));
+
+    const int r0 = tgpig.y*NR0;
+    const int r1 = tgpig.x*NR1;
+
+    const short nr0 = (args.n_rows - r0 < NR0) ? (args.n_rows - r0) : NR0;
+    const short nr1 = (args.n_in   - r1 < NR1) ? (args.n_in   - r1) : NR1;
+
+    // a thread never reads outside the matrix
+    const short lr0 = ((short)tiitg/NL0) < nr0 ? ((short)tiitg/NL0) : nr0 - 1;
+    const short lr1 = ((short)tiitg/NL1) < nr1 ? ((short)tiitg/NL1) : nr1 - 1;
+
+    const short il0 = (tiitg % NL0);
+    short il = il0;
+
+    device const block_q * x = (device const block_q *)(src0 + args.row_bytes*(r0 + lr0)) + il0/nl;
+
+    const short iy = 8*(tiitg % NL1);
+    device const float * y = (device const float *)(src1 + args.x_stride*(r1 + lr1) + sizeof(float)*iy);
+
+    simdgroup_half8x8  ma[4];
+    simdgroup_half8x8  mb[2];
+    simdgroup_float8x8 mc[8];
+    for (short i = 0; i < 8; i++) {
+        mc[i] = make_filled_simdgroup_matrix<float, 8>(0.f);
+    }
+
+    for (int loop_k = 0; loop_k < args.n_cols; loop_k += NK) {
+        half4x4 temp_a;
+        dequantize_func(x, il, temp_a);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        FOR_UNROLL (short i = 0; i < 16; i++) {
+            const short sx = 2*il0 + i/8;
+            const short sy = (tiitg/NL0)/8;
+            const short lx = (tiitg/NL0)%8;
+            const short ly = i%8;
+            const short ib = 8*sx + sy;
+            *(sa + 64*ib + 8*ly + lx) = temp_a[i/4][i%4];
+        }
+        {
+            const short sx = (tiitg%NL1);
+            const short sy = (tiitg/NL1)/8;
+            const short ly = (tiitg/NL1)%8;
+            const short ib = 4*sx + sy;
+            *(threadgroup half2x4 *)(sb + 64*ib + 8*ly) = (half2x4)(*((device float2x4 *) y));
+        }
+
+        il = (il + 2 < nl) ? il + 2 : il % 2;
+        x  = (il < 2) ? x + (2 + nl - 1)/nl : x;
+        y += NK;
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        threadgroup const half * lsma = (sa + 4*64*(sgitg%2));
+        threadgroup const half * lsmb = (sb + 2*64*(sgitg/2));
+        FOR_UNROLL (short ik = 0; ik < NK/8; ik++) {
+            simdgroup_barrier(mem_flags::mem_none);
+            FOR_UNROLL (short i = 0; i < 4; i++) {
+                simdgroup_load(ma[i], lsma + 64*i, 8, 0, false);
+            }
+            simdgroup_barrier(mem_flags::mem_none);
+            FOR_UNROLL (short i = 0; i < 2; i++) {
+                simdgroup_load(mb[i], lsmb + 64*i, 8, 0, false);
+            }
+            simdgroup_barrier(mem_flags::mem_none);
+            FOR_UNROLL (short i = 0; i < 8; i++) {
+                simdgroup_multiply_accumulate(mc[i], mb[i/4], ma[i%4], mc[i]);
+            }
+            lsma += 8*64;
+            lsmb += 4*64;
+        }
+    }
+
+    if (nr0 == NR0 && nr1 == NR1) {
+        device float * C = dst + (r0 + 32*(sgitg & 1)) + (uint64_t) (r1 + 16*(sgitg >> 1))*args.y_stride;
+        for (short i = 0; i < 8; i++) {
+            simdgroup_store(mc[i], C + 8*(i%4) + (uint64_t) 8*args.y_stride*(i/4), args.y_stride, 0, false);
+        }
+    } else {
+        // a block at the edge goes through threadgroup memory, so nothing is written outside the matrix
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup float * temp_str = ((threadgroup float *) shmem) + 32*(sgitg&1) + (16*(sgitg >> 1))*NR0;
+        for (short i = 0; i < 8; i++) {
+            simdgroup_store(mc[i], temp_str + 8*(i%4) + 8*NR0*(i/4), NR0, 0, false);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgitg == 0) {
+            for (int j = tiitg; j < nr1; j += NR1) {
+                device float *      D = dst + r0 + (uint64_t) (r1 + j)*args.y_stride;
+                threadgroup float * C = ((threadgroup float *) shmem) + j*NR0;
+                for (int i = 0; i < nr0; i++) {
+                    D[i] = C[i];
+                }
+            }
+        }
+    }
+}
+
+typedef decltype(q4e_mm<block_q8_0, 2, dequantize_q8_0>) q4e_mm_t;
+
+template [[host_name("q4e_mm_q8_0")]]   kernel q4e_mm_t q4e_mm<block_q8_0,   2,  dequantize_q8_0>;
+template [[host_name("q4e_mm_q4_K")]]   kernel q4e_mm_t q4e_mm<block_q4_K,   16, dequantize_q4_K>;
+template [[host_name("q4e_mm_q5_K")]]   kernel q4e_mm_t q4e_mm<block_q5_K,   16, dequantize_q5_K>;
+template [[host_name("q4e_mm_iq4_xs")]] kernel q4e_mm_t q4e_mm<block_iq4_xs, 16, dequantize_iq4_xs>;
+template [[host_name("q4e_mm_bf16")]]   kernel q4e_mm_t q4e_mm<bfloat4x4,    1,  dequantize_bf16>;
