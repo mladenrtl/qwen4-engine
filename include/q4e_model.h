@@ -2,6 +2,7 @@
 
 #include "q4e_cache.h"
 #include "q4e_gguf.h"
+#include "q4e_metal.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -12,6 +13,7 @@ typedef struct {
     uint64_t     runtime_reserve; // kept free of weights: attention cache, layer state, scratch
     int          n_io_threads;
     bool         wire;            // wire the dense weights and the expert cache
+    bool         gpu;             // long prompts on the GPU (Metal), if there is one
     const char * trace_path;      // expert request trace, or NULL
 } q4e_params;
 
@@ -32,6 +34,7 @@ typedef struct {
     const q4e_tensor * ple;
 
     q4e_cache * cache;
+    q4e_metal * gpu;         // NULL: everything on the CPU
     uint64_t    dense_bytes; // wired
     uint64_t    runtime_reserve;
 } q4e_model;

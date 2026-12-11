@@ -1,5 +1,5 @@
 // HTTP server with the OpenAI-style chat API for the engine: one model, one request at a time
-// usage: q4e-server MODEL.gguf [--host 127.0.0.1] [--port 8080] [--ctx N] [--limit GIB] [--think] [--api-key KEY] [--cors ORIGIN] [--coarse] [--snapshots DIR] [--snapshot-gb N]
+// usage: q4e-server MODEL.gguf [--host 127.0.0.1] [--port 8080] [--ctx N] [--limit GIB] [--think] [--api-key KEY] [--cors ORIGIN] [--coarse] [--no-gpu] [--snapshots DIR] [--snapshot-gb N]
 //   GET  /health, GET /v1/models, POST /v1/chat/completions (messages, tools, stream, max_tokens, temperature, top_p, top_k,
 //   min_p, presence_penalty, seed, stop, reasoning_effort or enable_thinking, tool_choice "auto" or "none")
 // --think  answers reason first unless the request says otherwise; --cors allows one browser origin ("*" for any)
@@ -32,7 +32,7 @@
 #define MAX_BODY    (64 << 20)
 #define MAX_CALLS   32
 #define MAX_STOPS   8
-#define PROMPT_SLICE 256 // prompt tokens per progress line
+#define PROMPT_SLICE 256 // fewest prompt tokens per progress line; with the GPU a slice is one 512-token chunk
 #define SNAP_MAGIC   0x50453451u // "Q4EP"
 #define SNAP_GAP     512  // fewest tokens between two snapshots of one prompt
 #define SNAP_EVERY   2048 // a snapshot at least this often inside one long message
@@ -749,8 +749,9 @@ static void chat_completions(server * s, int fd, const char * body, size_t body_
             cut[n_cut++] = last;
         }
     }
+    const int chunk = q4e_ctx_chunk(s->c), slice = chunk > PROMPT_SLICE ? chunk : PROMPT_SLICE;
     for (int done = 0; done < todo.n;) {
-        int n = todo.n - done < PROMPT_SLICE ? todo.n - done : PROMPT_SLICE;
+        int n = todo.n - done < slice ? todo.n - done : slice;
         if (ci < n_cut && cut[ci] - done < n) {
             n = cut[ci] - done;
         }
@@ -786,7 +787,7 @@ static void chat_completions(server * s, int fd, const char * body, size_t body_
             snap_save(s);
             ci++;
         }
-        if (todo.n > PROMPT_SLICE) {
+        if (todo.n > slice) {
             const double dt = now_s() - t0, rate = done / (dt > 1e-9 ? dt : 1e-9);
             const int    left = (int) ((todo.n - done) / rate + 0.5);
             fprintf(stderr, "prompt %d/%d (%d%%), %.1f tok/s", done, todo.n, 100 * done / todo.n, rate);
@@ -1063,7 +1064,7 @@ static void handle(server * s, int fd) {
 
 int main(int argc, char ** argv) {
     if (argc < 2) {
-        fprintf(stderr, "usage: %s MODEL.gguf [--host 127.0.0.1] [--port 8080] [--ctx N] [--limit GIB] [--think] [--api-key KEY] [--cors ORIGIN] [--coarse] [--snapshots DIR] [--snapshot-gb N]\n",
+        fprintf(stderr, "usage: %s MODEL.gguf [--host 127.0.0.1] [--port 8080] [--ctx N] [--limit GIB] [--think] [--api-key KEY] [--cors ORIGIN] [--coarse] [--no-gpu] [--snapshots DIR] [--snapshot-gb N]\n",
                 argv[0]);
         return 1;
     }
@@ -1082,6 +1083,9 @@ int main(int argc, char ** argv) {
             continue;
         } else if (strcmp(a, "--coarse") == 0) {
             cp.fine = false;
+            continue;
+        } else if (strcmp(a, "--no-gpu") == 0) {
+            mp.gpu = false;
             continue;
         } else if (!v) {
             fprintf(stderr, "unknown or incomplete argument %s\n", a);
@@ -1179,8 +1183,8 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "cannot listen on %s:%d: %s\n", host, port, strerror(errno));
         return 1;
     }
-    fprintf(stderr, "q4e-server: http://%s:%d/v1/chat/completions, context %d tokens, expert cache %.2f GiB%s\n", host, port, cp.n_ctx,
-            q4e_cache_bytes(s.m->cache) / 1073741824.0, s.api_key ? ", API key required" : "");
+    fprintf(stderr, "q4e-server: http://%s:%d/v1/chat/completions, context %d tokens, expert cache %.2f GiB, prompts on the %s%s\n", host, port,
+            cp.n_ctx, q4e_cache_bytes(s.m->cache) / 1073741824.0, s.m->gpu && !cp.exact ? "GPU" : "CPU", s.api_key ? ", API key required" : "");
     if (s.snap_max) {
         fprintf(stderr, "q4e-server: snapshots in %s, %d saved (%.2f of %.1f GiB)\n", s.snap_dir, s.n_snaps, snap_bytes(&s) / 1073741824.0,
                 s.snap_max / 1073741824.0);

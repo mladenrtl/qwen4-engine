@@ -23,8 +23,14 @@ $(BUILD)/libq4e.a: $(LIB_OBJ)
 $(BUILD)/%.o: src/%.c $(wildcard include/*.h src/*.h) | $(BUILD)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-$(BUILD)/metal.o: src/metal.m $(wildcard include/*.h) | $(BUILD)
+# metal.o is rebuilt when METAL changes: the stamp file holds the last value
+$(BUILD)/metal.flags: FORCE | $(BUILD)
+	@echo '$(METAL)' | cmp -s - $@ || echo '$(METAL)' > $@
+
+$(BUILD)/metal.o: src/metal.m $(wildcard include/*.h) $(BUILD)/metal.flags | $(BUILD)
 	$(CC) $(CFLAGS) $(METAL_FLAGS) -x objective-c -c -o $@ $<
+
+FORCE:
 
 src/metal_src.c: src/metal/kernels.metal tools/gen-metal-src.py
 	python3 tools/gen-metal-src.py $< $@
@@ -38,7 +44,7 @@ $(BUILD):
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all clean
+.PHONY: all clean FORCE
 
 # tests compare against the llama.cpp reference build in ref/llama-build
 GGML_INC := ../llama.cpp/ggml/include

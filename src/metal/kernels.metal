@@ -4,7 +4,8 @@
 // (ggml/src/ggml-metal/kernels/mul_mm.metal, dequantize.h, common.h), MIT license,
 // Copyright (c) 2023-2026 The ggml authors; see THIRD_PARTY_NOTICES.md.
 // Changes: only the weight types this model uses, plain strides instead of ggml tensor shapes,
-// an output row stride, and bounds checks chosen at run time.
+// an output row stride, bounds checks chosen at run time, and a power-of-two scale per input row so that
+// inputs above the half-precision range do not overflow (q4e_row_scale, q4e_row_unscale).
 
 #include <metal_stdlib>
 using namespace metal;
@@ -24,6 +25,14 @@ typedef struct { half d; half dmin; uint8_t scales[12]; uint8_t qh[32]; uint8_t 
 typedef struct { half d; uint16_t scales_h; uint8_t scales_l[4]; uint8_t qs[128]; } block_iq4_xs;
 
 // each call decodes 16 weights: chunk il of a block
+void dequantize_f32(device const float4x4 * src, short il, thread half4x4 & reg) {
+    reg = (half4x4)(*src);
+}
+
+void dequantize_f16(device const half4x4 * src, short il, thread half4x4 & reg) {
+    reg = *src;
+}
+
 void dequantize_bf16(device const bfloat4x4 * src, short il, thread half4x4 & reg) {
     reg = (half4x4)(float4x4)(*src);
 }
@@ -106,14 +115,59 @@ typedef struct {
     uint64_t y_stride; // floats between outputs
 } q4e_mm_args;
 
+// the scale of each input row: 1, or the power of two that brings its largest value to at most 2^14,
+// a quarter of the half-precision range (65504); one threadgroup of 128 threads per row
+kernel void q4e_row_scale(
+        constant q4e_mm_args & args,
+        device const char *  src1,
+        device       float * scale,
+        uint   row  [[threadgroup_position_in_grid]],
+        ushort tid  [[thread_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]],
+        ushort sg   [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float part[4];
+    device const float * x = (device const float *)(src1 + args.x_stride*row);
+    float m = 0.0f;
+    for (int i = tid; i < args.n_cols; i += 128) {
+        m = max(m, fabs(x[i]));
+    }
+    m = simd_max(m);
+    if (lane == 0) {
+        part[sg] = m;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        m = max(max(part[0], part[1]), max(part[2], part[3]));
+        scale[row] = m > 16384.0f ? exp2(-ceil(log2(m / 16384.0f))) : 1.0f;
+    }
+}
+
+// divides the outputs of a scaled input row by its scale again; rows with scale 1 return at once
+kernel void q4e_row_unscale(
+        constant q4e_mm_args & args,
+        device const float * scale,
+        device       float * dst,
+        uint   row [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]]) {
+    const float s = scale[row];
+    if (s == 1.0f) {
+        return;
+    }
+    device float * y = dst + (uint64_t) row*args.y_stride;
+    for (int i = tid; i < args.n_rows; i += 128) {
+        y[i] /= s;
+    }
+}
+
 // one threadgroup of 4 simdgroups computes 64 rows x 32 inputs; weights and inputs go through half precision,
-// the sums are float
+// the sums are float; each input row is multiplied by its scale first (see q4e_row_scale)
 template<typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread half4x4 &)>
 kernel void q4e_mm(
         constant q4e_mm_args & args,
         device const char * src0,
         device const char * src1,
         device       float * dst,
+        device const float * scale,
         threadgroup  char * shmem [[threadgroup(0)]],
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiitg[[thread_index_in_threadgroup]],
@@ -144,6 +198,7 @@ kernel void q4e_mm(
 
     const short iy = 8*(tiitg % NL1);
     device const float * y = (device const float *)(src1 + args.x_stride*(r1 + lr1) + sizeof(float)*iy);
+    const float          ys = scale[r1 + lr1];
 
     simdgroup_half8x8  ma[4];
     simdgroup_half8x8  mb[2];
@@ -169,7 +224,7 @@ kernel void q4e_mm(
             const short sy = (tiitg/NL1)/8;
             const short ly = (tiitg/NL1)%8;
             const short ib = 4*sx + sy;
-            *(threadgroup half2x4 *)(sb + 64*ib + 8*ly) = (half2x4)(*((device float2x4 *) y));
+            *(threadgroup half2x4 *)(sb + 64*ib + 8*ly) = (half2x4)(*((device float2x4 *) y) * ys);
         }
 
         il = (il + 2 < nl) ? il + 2 : il % 2;
@@ -230,3 +285,5 @@ template [[host_name("q4e_mm_q4_K")]]   kernel q4e_mm_t q4e_mm<block_q4_K,   16,
 template [[host_name("q4e_mm_q5_K")]]   kernel q4e_mm_t q4e_mm<block_q5_K,   16, dequantize_q5_K>;
 template [[host_name("q4e_mm_iq4_xs")]] kernel q4e_mm_t q4e_mm<block_iq4_xs, 16, dequantize_iq4_xs>;
 template [[host_name("q4e_mm_bf16")]]   kernel q4e_mm_t q4e_mm<bfloat4x4,    1,  dequantize_bf16>;
+template [[host_name("q4e_mm_f16")]]    kernel q4e_mm_t q4e_mm<half4x4,      1,  dequantize_f16>;
+template [[host_name("q4e_mm_f32")]]    kernel q4e_mm_t q4e_mm<float4x4,     1,  dequantize_f32>;

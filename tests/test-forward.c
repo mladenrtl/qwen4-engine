@@ -1,6 +1,7 @@
 // runs the engine over the tokens of a reference dump (see ref/dump.cpp) and compares the tapped values with it
-// usage: test-forward MODEL.gguf DUMP.bin [--exact] [--coarse] [--layers] [--batch]
+// usage: test-forward MODEL.gguf DUMP.bin [--exact] [--coarse] [--layers] [--batch] [--gap N] [--no-gpu]
 // --batch evaluates the tokens between two compared positions in chunks; the tensors inside the layers are then not compared
+// --gap N (with --batch) compares only positions at least N tokens apart, so that each chunk is long enough for the GPU (64)
 #include "q4e_ctx.h"
 
 #include <fcntl.h>
@@ -134,8 +135,15 @@ int main(int argc, char ** argv) {
     }
     q4e_ctx_params cp = q4e_ctx_params_default();
     cmp_state      st = { 0 };
-    bool           batch = false;
+    bool           batch = false, gpu = true;
+    int            gap   = 1;
     for (int i = 3; i < argc; i++) {
+        if (strcmp(argv[i], "--gap") == 0 && i + 1 < argc) {
+            gap   = atoi(argv[++i]);
+            batch = true;
+            continue;
+        }
+        gpu          &= strcmp(argv[i], "--no-gpu") != 0;
         cp.exact     |= strcmp(argv[i], "--exact") == 0;
         cp.fine      &= strcmp(argv[i], "--coarse") != 0;
         batch        |= strcmp(argv[i], "--batch") == 0;
@@ -177,6 +185,7 @@ int main(int argc, char ** argv) {
     char        err[256] = { 0 };
     q4e_params  mp = q4e_params_default();
     mp.runtime_reserve = q4e_reserve_for_ctx(cp.n_ctx);
+    mp.gpu             = gpu && !cp.exact; // exact mode never uses the GPU, so it need not reserve memory for it
     q4e_model * m  = q4e_model_open(argv[1], NULL, &mp, err, sizeof(err));
     if (!m) {
         fprintf(stderr, "%s\n", err);
@@ -202,7 +211,7 @@ int main(int argc, char ** argv) {
             int32_t next = n_tokens - 1;
             for (size_t k = 0; k < st.n_recs; k++) {
                 const record * r = &st.recs[k];
-                if (r->pos >= i && r->pos < next && strcmp(r->name, "result_output") == 0) {
+                if (r->pos >= i + gap - 1 && r->pos < next && strcmp(r->name, "result_output") == 0) {
                     next = r->pos;
                 }
             }

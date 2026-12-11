@@ -1,6 +1,7 @@
 #include "q4e_ctx.h"
 
 #include "q4e_kernels.h"
+#include "q4e_metal.h"
 #include "q4e_pool.h"
 #include "q4e_quant.h"
 
@@ -17,8 +18,10 @@
 #define MAX_USED    16
 #define MAX_COLS    8192
 #ifndef MAX_BATCH
-#define MAX_BATCH 32 // tokens per chunk of a prompt
+#define MAX_BATCH 32 // tokens per chunk of a prompt on the CPU
 #endif
+#define MAX_CHUNK 512 // tokens per chunk with the GPU: nearly every expert of a layer is used once per chunk
+#define GPU_MIN   64  // matrix products with fewer inputs stay on the CPU
 #define BIG         16384
 #define SMALL       256
 
@@ -56,9 +59,9 @@ typedef struct {
 
 // scratch of one thread for the experts of a chunk
 typedef struct {
-    float * gate; // [MAX_BATCH][n_ff]
+    float * gate; // [chunk][n_ff]
     float * up;
-    q4e_xq  xq[MAX_BATCH]; // the inputs of the down projections
+    q4e_xq  xq[MAX_CHUNK]; // the inputs of the down projections
 } expert_scratch;
 
 struct q4e_ctx {
@@ -104,8 +107,23 @@ struct q4e_ctx {
     float *   small;      // [SMALL]
     float *   exy;        // [n_used][n_embd] outputs of the experts of the token
     int32_t * sel;        // [n_ctx] the tokens the attention reads, when not all
-    int       n_sel[MAX_BATCH];
-    q4e_xq    xq[MAX_BATCH];
+    int       n_sel[MAX_CHUNK];
+    int       sel_w;      // row length of c->sel: the most tokens a selection holds
+    q4e_xq    xq[MAX_CHUNK];
+
+    // per chunk, too large for the stack
+    int32_t *  r_ids;    // [chunk][MAX_USED] experts of each token
+    float *    r_w;      // [chunk][MAX_USED] their weights
+    int16_t *  pair_t;   // [chunk * MAX_USED] token of a (token, expert) pair, grouped by expert
+    int16_t *  pair_k;   // its place among the experts of the token
+    uint64_t * ple_rows; // [chunk][MAX_PLE]
+    float *    inject;   // [chunk][MAX_HC]
+
+    q4e_metal * gpu;   // NULL: all on the CPU
+    int         chunk; // tokens per chunk of a prompt
+    void *      gbuf[16];   // buffers shared with the GPU, unregistered before they are freed
+    size_t      gbytes[16];
+    int         n_gbuf;
 
     float *          scores;     // [n_threads][n_ctx]
     float *          pool_score; // [n_ctx / kpool], twice
@@ -266,9 +284,19 @@ static void exact_task(void * vctx, int begin, int end, int thread) {
 
 // y[t] = w x[t] for the T tokens of the chunk, on all threads; x and y are rows of sx and sy floats
 static void mvb_(q4e_ctx * c, const wt * w, const float * x, size_t sx, float * y, size_t sy, int T) {
-    const float *  px[MAX_BATCH];
-    const q4e_xq * pq[MAX_BATCH];
-    float *        py[MAX_BATCH];
+    if (c->gpu && T >= GPU_MIN && q4e_metal_supports(w->type) && w->cols % 32 == 0) {
+        if (q4e_metal_matmul(c->gpu, w->type, w->data, w->cols, w->rows, T, x, sx, y, sy)) {
+            return;
+        }
+        static bool warned = false;
+        if (!warned) {
+            fprintf(stderr, "q4e: a GPU matrix product failed, it runs on the CPU\n");
+            warned = true;
+        }
+    }
+    const float *  px[MAX_CHUNK];
+    const q4e_xq * pq[MAX_CHUNK];
+    float *        py[MAX_CHUNK];
     for (int t = 0; t < T; t++) {
         px[t] = x + (size_t) t * sx;
         py[t] = y + (size_t) t * sy;
@@ -497,7 +525,7 @@ static void attn_task(void * vctx, int begin, int end, int thread) {
         const int       t    = i / c->n_head, h = i % c->n_head;
         const int       hk   = h / (c->n_head / c->n_head_kv);
         const int       n_kv = c->n_sel[t] > 0 ? c->n_sel[t] : c->pos0 + t + 1;
-        const int32_t * sel  = c->n_sel[t] > 0 ? c->sel + (size_t) t * (size_t) c->params.n_ctx : NULL;
+        const int32_t * sel  = c->n_sel[t] > 0 ? c->sel + (size_t) t * (size_t) c->sel_w : NULL;
         const float *   qh   = c->big + (size_t) t * BIG + h * 2 * dh;
         float           mx   = -INFINITY;
         for (int j = 0; j < n_kv; j++) {
@@ -587,7 +615,7 @@ static void qsa_select(q4e_ctx * c, layer_t * l, int T, int il) {
         memcpy(sorted, score, sizeof(float) * (size_t) n_blocks);
         qsort(sorted, (size_t) n_blocks, sizeof(float), cmp_float_desc);
         const float cut = sorted[n_top - 1];
-        int32_t *   sel = c->sel + (size_t) t * (size_t) c->params.n_ctx;
+        int32_t *   sel = c->sel + (size_t) t * (size_t) c->sel_w;
         int         n = 0, n_picked = 0;
         // blocks above the cut, then blocks at the cut until n_top are picked
         for (int pass = 0; pass < 2; pass++) {
@@ -663,8 +691,6 @@ static void layer_attn(q4e_ctx * c, layer_t * l, int T, int il) {
 // mixture-of-experts feed-forward
 //
 
-#define MAX_PAIRS (MAX_BATCH * MAX_USED)
-
 typedef struct {
     q4e_ctx *               c;
     const q4e_cache_layer * info;
@@ -692,13 +718,13 @@ static void moe_task(void * vctx, int begin, int end, int thread) {
         const int       u  = m->order[i];
         const int       n  = m->start[u + 1] - m->start[u];
         const uint8_t * wg = m->slots[u] + l->slot_off[0], * wu = m->slots[u] + l->slot_off[1], * wd = m->slots[u] + l->slot_off[2];
-        const float *   px[MAX_BATCH];
-        const float *   ph[MAX_BATCH];
-        const q4e_xq *  pq[MAX_BATCH];
-        const q4e_xq *  pd[MAX_BATCH];
-        float *         pg[MAX_BATCH];
-        float *         pu[MAX_BATCH];
-        float *         po[MAX_BATCH];
+        const float *   px[MAX_CHUNK];
+        const float *   ph[MAX_CHUNK];
+        const q4e_xq *  pq[MAX_CHUNK];
+        const q4e_xq *  pd[MAX_CHUNK];
+        float *         pg[MAX_CHUNK];
+        float *         pu[MAX_CHUNK];
+        float *         po[MAX_CHUNK];
         for (int j = 0; j < n; j++) {
             const int t = m->pair_t[m->start[u] + j], k = m->pair_k[m->start[u] + j];
             px[j] = c->mixed + (size_t) t * ne;
@@ -745,8 +771,8 @@ static bool layer_ffn(q4e_ctx * c, layer_t * l, int T, int il) {
 
     // router: softmax over all experts, the top ones renormalized
     mvb(c, &l->gate_inp, c->mixed, (size_t) ne, c->big, BIG, T);
-    int32_t ids[MAX_BATCH][MAX_USED];
-    float   w[MAX_BATCH][MAX_USED];
+    int32_t (*ids)[MAX_USED] = (int32_t (*)[MAX_USED]) c->r_ids;
+    float (*w)[MAX_USED]     = (float (*)[MAX_USED]) c->r_w;
     int     count[256 + 1] = { 0 };
     for (int t = 0; t < T; t++) {
         float * probs = c->big + (size_t) t * BIG;
@@ -780,7 +806,7 @@ static bool layer_ffn(q4e_ctx * c, layer_t * l, int T, int il) {
     // the experts of the chunk, each with the list of its (token, place) pairs
     int32_t uid[256];
     int     index[256], start[256 + 1], fill[256];
-    int16_t pair_t[MAX_PAIRS], pair_k[MAX_PAIRS];
+    int16_t * pair_t = c->pair_t, * pair_k = c->pair_k;
     int     n_u = 0;
     start[0] = 0;
     for (int e = 0; e < nx; e++) {
@@ -917,7 +943,7 @@ static bool read_rows(q4e_ctx * c, const q4e_tensor * tensor, const uint64_t * r
 static bool layer_ple(q4e_ctx * c, layer_t * l, int T, int il) {
     const int ne = c->n_embd, hc = c->hc, hd = c->hc_dim, nh_ple = c->ple_n_heads;
 
-    uint64_t rows[MAX_BATCH * MAX_PLE];
+    uint64_t * rows = c->ple_rows;
     for (int t = 0; t < T; t++) {
         // the token and its predecessors; EOS, or the start of the sequence, cuts the window
         const int pos = c->pos0 + t;
@@ -1044,6 +1070,40 @@ static float * alloc_f(q4e_ctx * c, size_t n) {
     memset(p, 0, sizeof(float) * n);
     c->bytes += sizeof(float) * n;
     return p;
+}
+
+// a buffer the GPU may read or write: whole pages, shared without a copy once the context has all its buffers
+static float * alloc_g(q4e_ctx * c, size_t n) {
+    const size_t bytes = (sizeof(float) * n + 16383) & ~(size_t) 16383;
+    float *      p     = NULL;
+    if (c->n_gbuf == 16 || posix_memalign((void **) &p, 16384, bytes) != 0) {
+        return NULL;
+    }
+    memset(p, 0, bytes);
+    c->bytes             += bytes;
+    c->gbuf[c->n_gbuf]   = p;
+    c->gbytes[c->n_gbuf] = bytes;
+    c->n_gbuf++;
+    return p;
+}
+
+// shares the buffers from alloc_g with the GPU; if one cannot be shared, the context runs on the CPU
+static void share_buffers(q4e_ctx * c) {
+    for (int i = 0; c->gpu && i < c->n_gbuf; i++) {
+        if (!q4e_metal_register(c->gpu, c->gbuf[i], c->gbytes[i])) {
+            for (int j = 0; j < i; j++) {
+                q4e_metal_unregister(c->gpu, c->gbuf[j], c->gbytes[j]);
+            }
+            fprintf(stderr, "q4e: cannot share the chunk buffers with the GPU, prompts run on the CPU\n");
+            c->gpu   = NULL;
+            c->chunk = MAX_BATCH;
+        }
+    }
+}
+
+// the bytes q4e_xq_init allocates for n values: the value and the rest level
+static size_t xq_bytes(int n) {
+    return 2 * ((size_t) n + sizeof(float) * (size_t) (n / 256 + 1) + (sizeof(int16_t) + sizeof(float)) * (size_t) (n / 32 + 1));
 }
 
 q4e_ctx * q4e_ctx_create(q4e_model * m, const q4e_ctx_params * params, char * err, size_t err_size) {
@@ -1198,28 +1258,44 @@ q4e_ctx * q4e_ctx_create(q4e_model * m, const q4e_ctx_params * params, char * er
         goto fail;
     }
 
-    const size_t B = MAX_BATCH, n_ctx = (size_t) params->n_ctx;
+    if (c->idx_top_k <= 0) {
+        snprintf(err, err_size, "the model has no attention.indexer.top_k");
+        goto fail;
+    }
+    // exact mode keeps everything on the CPU
+    c->gpu   = params->exact ? NULL : m->gpu;
+    c->chunk = c->gpu ? MAX_CHUNK : MAX_BATCH;
+    c->sel_w = c->idx_top_k + c->kpool;
+    const size_t B = (size_t) c->chunk, n_ctx = (size_t) params->n_ctx;
     c->n_threads  = q4e_pool_n_threads(c->pool);
-    c->res        = alloc_f(c, B * (size_t) c->hc_dim);
-    c->xn         = alloc_f(c, B * (size_t) c->hc_dim);
-    c->gate       = alloc_f(c, B * (size_t) c->hc_dim);
-    c->mixed      = alloc_f(c, B * (size_t) c->n_embd);
-    c->blk        = alloc_f(c, B * (size_t) c->n_embd);
-    c->big        = alloc_f(c, B * BIG);
-    c->big2       = alloc_f(c, B * BIG);
-    c->small      = alloc_f(c, B * SMALL);
-    c->exy        = alloc_f(c, B * (size_t) c->n_used * (size_t) c->n_embd);
+    c->res        = alloc_g(c, B * (size_t) c->hc_dim);
+    c->xn         = alloc_g(c, B * (size_t) c->hc_dim);
+    c->gate       = alloc_g(c, B * (size_t) c->hc_dim);
+    c->mixed      = alloc_g(c, B * (size_t) c->n_embd);
+    c->blk        = alloc_g(c, B * (size_t) c->n_embd);
+    c->big        = alloc_g(c, B * BIG);
+    c->big2       = alloc_g(c, B * BIG);
+    c->small      = alloc_g(c, B * SMALL);
+    c->exy        = alloc_g(c, B * (size_t) c->n_used * (size_t) c->n_embd);
     c->scores     = alloc_f(c, (size_t) c->n_threads * n_ctx);
     c->pool_score = alloc_f(c, 2 * (n_ctx / (size_t) (c->kpool ? c->kpool : 1) + 1));
     c->logits     = alloc_f(c, (size_t) c->n_vocab);
-    c->sel        = malloc(sizeof(int32_t) * B * n_ctx);
+    c->sel        = malloc(sizeof(int32_t) * B * (size_t) c->sel_w);
+    c->r_ids      = malloc(sizeof(int32_t) * B * MAX_USED);
+    c->r_w        = alloc_f(c, B * MAX_USED);
+    c->pair_t     = malloc(sizeof(int16_t) * B * MAX_USED);
+    c->pair_k     = malloc(sizeof(int16_t) * B * MAX_USED);
+    c->ple_rows   = malloc(sizeof(uint64_t) * B * MAX_PLE);
+    c->inject     = alloc_f(c, B * MAX_HC);
     c->ex         = calloc((size_t) c->n_threads, sizeof(expert_scratch));
-    c->bytes     += sizeof(int32_t) * B * n_ctx;
+    c->bytes     += sizeof(int32_t) * B * (size_t) c->sel_w + (sizeof(int32_t) + 2 * sizeof(int16_t)) * B * MAX_USED + sizeof(uint64_t) * B * MAX_PLE;
     ok = c->res && c->xn && c->gate && c->mixed && c->blk && c->big && c->big2 && c->small && c->exy && c->scores && c->pool_score && c->logits &&
-         c->sel && c->ex && c->kpool > 0 && c->n_expert <= 256 && c->v_heads <= 128;
+         c->sel && c->r_ids && c->r_w && c->pair_t && c->pair_k && c->ple_rows && c->inject && c->ex && c->kpool > 0 && c->n_expert <= 256 &&
+         c->v_heads <= 128;
     for (size_t t = 0; ok && t < B; t++) {
         ok = q4e_xq_init(&c->xq[t], MAX_COLS);
         c->xq[t].fine = params->fine;
+        c->bytes += xq_bytes(MAX_COLS);
     }
     for (int th = 0; ok && th < c->n_threads; th++) {
         c->ex[th].gate = alloc_f(c, B * (size_t) c->n_ff);
@@ -1228,12 +1304,14 @@ q4e_ctx * q4e_ctx_create(q4e_model * m, const q4e_ctx_params * params, char * er
         for (size_t j = 0; ok && j < B; j++) {
             ok = q4e_xq_init(&c->ex[th].xq[j], c->n_ff);
             c->ex[th].xq[j].fine = params->fine;
+            c->bytes += xq_bytes(c->n_ff);
         }
     }
     if (!ok) {
         snprintf(err, err_size, "out of memory");
         goto fail;
     }
+    share_buffers(c);
     if (c->bytes > m->runtime_reserve) {
         snprintf(err, err_size, "the context needs %.2f GiB, more than the runtime reserve of %.2f GiB: lower n_ctx", c->bytes / 1073741824.0,
                  m->runtime_reserve / 1073741824.0);
@@ -1251,6 +1329,10 @@ void q4e_ctx_free(q4e_ctx * c) {
         return;
     }
     q4e_pool_free(c->pool);
+    // shared buffers are unregistered before they are freed (a no-op for buffers that were never shared)
+    for (int i = 0; c->gpu && i < c->n_gbuf; i++) {
+        q4e_metal_unregister(c->gpu, c->gbuf[i], c->gbytes[i]);
+    }
     for (int il = 0; c->layers && il < c->n_layer; il++) {
         layer_t * l = &c->layers[il];
         free(l->gdn_state);
@@ -1265,11 +1347,11 @@ void q4e_ctx_free(q4e_ctx * c) {
     for (int th = 0; c->ex && th < c->n_threads; th++) {
         free(c->ex[th].gate);
         free(c->ex[th].up);
-        for (int j = 0; j < MAX_BATCH; j++) {
+        for (int j = 0; j < MAX_CHUNK; j++) {
             q4e_xq_free(&c->ex[th].xq[j]);
         }
     }
-    for (int t = 0; t < MAX_BATCH; t++) {
+    for (int t = 0; t < MAX_CHUNK; t++) {
         q4e_xq_free(&c->xq[t]);
     }
     free(c->ex);
@@ -1287,6 +1369,12 @@ void q4e_ctx_free(q4e_ctx * c) {
     free(c->scores);
     free(c->pool_score);
     free(c->sel);
+    free(c->r_ids);
+    free(c->r_w);
+    free(c->pair_t);
+    free(c->pair_k);
+    free(c->ple_rows);
+    free(c->inject);
     free(c->logits);
     free(c);
 }
@@ -1296,13 +1384,13 @@ void q4e_ctx_set_tap(q4e_ctx * c, q4e_tap_fn fn, void * user_data) {
     c->tap_ud = user_data;
 }
 
-// one chunk of at most MAX_BATCH tokens through all layers
+// one chunk of at most c->chunk tokens through all layers
 static bool eval_chunk_(q4e_ctx * c, const int32_t * tokens, int T, bool want_logits) {
     const int ne = c->n_embd, hd = c->hc_dim;
     c->pos0 = c->n_past;
     c->T    = T;
 
-    uint64_t rows[MAX_BATCH];
+    uint64_t rows[MAX_CHUNK];
     for (int t = 0; t < T; t++) {
         if (tokens[t] < 0 || tokens[t] >= c->n_vocab) {
             return false;
@@ -1323,7 +1411,7 @@ static bool eval_chunk_(q4e_ctx * c, const int32_t * tokens, int T, bool want_lo
         }
     }
 
-    float inject[MAX_BATCH * MAX_HC];
+    float * inject = c->inject;
     for (int il = 0; il < c->n_layer; il++) {
         layer_t * l = &c->layers[il];
         t0          = tnow();
@@ -1396,7 +1484,7 @@ bool q4e_eval_batch(q4e_ctx * c, const int32_t * tokens, int n) {
         return false;
     }
     for (int i = 0; i < n;) {
-        const int T = n - i < MAX_BATCH ? n - i : MAX_BATCH;
+        const int T = n - i < c->chunk ? n - i : c->chunk;
         if (!eval_chunk(c, tokens + i, T, i + T == n)) {
             return false;
         }
@@ -1535,6 +1623,10 @@ int q4e_n_vocab(const q4e_ctx * c) {
 
 int q4e_n_past(const q4e_ctx * c) {
     return c->n_past;
+}
+
+int q4e_ctx_chunk(const q4e_ctx * c) {
+    return c->chunk;
 }
 
 uint64_t q4e_ctx_bytes(const q4e_ctx * c) {

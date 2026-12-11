@@ -36,6 +36,8 @@ const float * q4e_logits(const q4e_ctx * c);
 int           q4e_n_vocab(const q4e_ctx * c);
 int           q4e_n_past(const q4e_ctx * c);
 uint64_t      q4e_ctx_bytes(const q4e_ctx * c);
+// tokens per chunk of a prompt: 512 with the GPU, 32 without; slices of a prompt should be multiples of it
+int           q4e_ctx_chunk(const q4e_ctx * c);
 
 // the state of the sequence (its n_past tokens, recurrent states, attention cache and logits), to resume it later
 // without evaluating the tokens again; a state is read back only by a context of the same model and the same input mode
