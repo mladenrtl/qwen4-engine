@@ -76,7 +76,7 @@ typedef struct {
 } region;
 
 #define MAX_REGIONS 4096
-#define N_MM        7
+#define N_MM        8
 #define MAX_IN      4096 // inputs per product, the size of the scale buffer
 
 struct q4e_metal {
@@ -96,8 +96,8 @@ struct q4e_metal {
     size_t   page;
 };
 
-static const uint32_t     mm_types[N_MM] = { Q4E_T_Q8_0, Q4E_T_Q4_K, Q4E_T_Q5_K, Q4E_T_IQ4_XS, Q4E_T_BF16, Q4E_T_F16, Q4E_T_F32 };
-static const char * const mm_names[N_MM] = { "q4e_mm_q8_0", "q4e_mm_q4_K", "q4e_mm_q5_K", "q4e_mm_iq4_xs", "q4e_mm_bf16", "q4e_mm_f16", "q4e_mm_f32" };
+static const uint32_t     mm_types[N_MM] = { Q4E_T_Q8_0, Q4E_T_Q4_K, Q4E_T_Q5_K, Q4E_T_IQ4_XS, Q4E_T_BF16, Q4E_T_F16, Q4E_T_F32, Q4E_T_Q6_K };
+static const char * const mm_names[N_MM] = { "q4e_mm_q8_0", "q4e_mm_q4_K", "q4e_mm_q5_K", "q4e_mm_iq4_xs", "q4e_mm_bf16", "q4e_mm_f16", "q4e_mm_f32", "q4e_mm_q6_K" };
 
 static int mm_index(uint32_t type) {
     for (int i = 0; i < N_MM; i++) {

@@ -23,6 +23,7 @@ typedef struct { half d; int8_t qs[32]; } block_q8_0;
 typedef struct { half d; half dmin; uint8_t scales[12]; uint8_t qs[128]; } block_q4_K;
 typedef struct { half d; half dmin; uint8_t scales[12]; uint8_t qh[32]; uint8_t qs[128]; } block_q5_K;
 typedef struct { half d; uint16_t scales_h; uint8_t scales_l[4]; uint8_t qs[128]; } block_iq4_xs;
+typedef struct { uint8_t ql[128]; uint8_t qh[64]; int8_t scales[16]; half d; } block_q6_K;
 
 // each call decodes 16 weights: chunk il of a block
 void dequantize_f32(device const float4x4 * src, short il, thread half4x4 & reg) {
@@ -85,6 +86,38 @@ void dequantize_q5_K(device const block_q5_K * xb, short il, thread half4x4 & re
     const float qh_val = il<2 ? 16.f : 256.f;
     for (int i = 0; i < 16; ++i) {
         reg[i/4][i%4] = (half) (dl * ((q[i] & mask) + (qh[i] & ul ? qh_val : 0)) - ml);
+    }
+}
+
+void dequantize_q6_K(device const block_q6_K * xb, short il, thread half4x4 & reg) {
+    const half d_all = xb->d;
+    device const uint16_t * ql = (device const uint16_t *)xb->ql;
+    device const uint16_t * qh = (device const uint16_t *)xb->qh;
+    device const int8_t * scales = (device const int8_t *)xb->scales;
+
+    ql = ql + 32*(il/8) + 16*((il/2)&1) + 8*(il&1);
+    qh = qh + 16*(il/8) + 8*(il&1);
+    float sc = scales[(il%2) + 2 * ((il/2))];
+    il = (il/2) & 3;
+
+    const uint32_t kmask1 = il>1 ? (il>2 ? 0xC0C0C0C0 : 0x30303030) : (il>0 ? 0x0C0C0C0C : 0x03030303);
+    const uint32_t kmask2 = il>1 ? 0xF0F0F0F0                       : 0x0F0F0F0F;
+    const float ml = d_all * sc * 32.f;
+    const float dl0 = d_all * sc;
+    const float dl1 = dl0 / 256.f;
+    const float dl2 = dl0 / (256.f * 256.f);
+    const float dl3 = dl0 / (256.f * 256.f * 256.f);
+    const uint8_t shr_h = il>2 ? 2 : 0;
+    const uint8_t shl_h = il>1 ? 0 : (il>0 ? 2 : 4);
+    const uint8_t shr_l = il>1 ? 4 : 0;
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t  low = (ql[2*i] | (uint32_t)(ql[2*i+1] << 16)) & kmask2;
+        const uint32_t high = (qh[2*i] | (uint32_t)(qh[2*i+1] << 16)) & kmask1;
+        const uint32_t q = ((high << shl_h) >> shr_h) | (low >> shr_l);
+        reg[i][0] = (half) (dl0 *  ((half)(q & 0xFF))       - ml);
+        reg[i][1] = (half) (dl1 * ((float)(q & 0xFF00))     - ml);
+        reg[i][2] = (half) (dl2 * ((float)(q & 0xFF0000))   - ml);
+        reg[i][3] = (half) (dl3 * ((float)(q & 0xFF000000)) - ml);
     }
 }
 
@@ -389,6 +422,7 @@ template [[host_name("q4e_mm_q8_0")]]   kernel q4e_mm_t q4e_mm<block_q8_0,   2, 
 template [[host_name("q4e_mm_q4_K")]]   kernel q4e_mm_t q4e_mm<block_q4_K,   16, dequantize_q4_K>;
 template [[host_name("q4e_mm_q5_K")]]   kernel q4e_mm_t q4e_mm<block_q5_K,   16, dequantize_q5_K>;
 template [[host_name("q4e_mm_iq4_xs")]] kernel q4e_mm_t q4e_mm<block_iq4_xs, 16, dequantize_iq4_xs>;
+template [[host_name("q4e_mm_q6_K")]]   kernel q4e_mm_t q4e_mm<block_q6_K,   16, dequantize_q6_K>;
 template [[host_name("q4e_mm_bf16")]]   kernel q4e_mm_t q4e_mm<bfloat4x4,    1,  dequantize_bf16>;
 template [[host_name("q4e_mm_f16")]]    kernel q4e_mm_t q4e_mm<half4x4,      1,  dequantize_f16>;
 template [[host_name("q4e_mm_f32")]]    kernel q4e_mm_t q4e_mm<float4x4,     1,  dequantize_f32>;
@@ -399,6 +433,7 @@ template [[host_name("q4e_mm_id_q8_0")]]   kernel q4e_mm_id_t q4e_mm_id<block_q8
 template [[host_name("q4e_mm_id_q4_K")]]   kernel q4e_mm_id_t q4e_mm_id<block_q4_K,   16, dequantize_q4_K>;
 template [[host_name("q4e_mm_id_q5_K")]]   kernel q4e_mm_id_t q4e_mm_id<block_q5_K,   16, dequantize_q5_K>;
 template [[host_name("q4e_mm_id_iq4_xs")]] kernel q4e_mm_id_t q4e_mm_id<block_iq4_xs, 16, dequantize_iq4_xs>;
+template [[host_name("q4e_mm_id_q6_K")]]   kernel q4e_mm_id_t q4e_mm_id<block_q6_K,   16, dequantize_q6_K>;
 template [[host_name("q4e_mm_id_bf16")]]   kernel q4e_mm_id_t q4e_mm_id<bfloat4x4,    1,  dequantize_bf16>;
 template [[host_name("q4e_mm_id_f16")]]    kernel q4e_mm_id_t q4e_mm_id<half4x4,      1,  dequantize_f16>;
 template [[host_name("q4e_mm_id_f32")]]    kernel q4e_mm_id_t q4e_mm_id<float4x4,     1,  dequantize_f32>;

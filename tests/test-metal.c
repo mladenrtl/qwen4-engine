@@ -357,6 +357,7 @@ int main(int argc, char ** argv) {
         { "blk.0.ffn_down_exps.weight", 0, 77, RANDOM },       // Q5_K 512 x 2048, expert 0
         { "blk.3.indexer.q_proj", 0, 77, RANDOM },             // BF16 2048 x 512
         { "blk.0.ffn_gate_inp.weight", 0, 77, RANDOM },        // F32 2048 x 256 (router)
+        { "output.weight", 600, 77, RANDOM },                  // Q6_K 2048 x 248320, the first 600 rows
         // input counts around the tile size
         { "blk.0.ffn_gate_inp.weight", 0, 1, RANDOM },
         { "blk.0.ffn_gate_inp.weight", 0, 31, RANDOM },

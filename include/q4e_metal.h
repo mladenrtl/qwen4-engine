@@ -17,7 +17,7 @@ bool q4e_metal_register(q4e_metal * g, const void * ptr, size_t len);
 // releases a range registered with the same ptr and len; call it before the memory is freed
 bool q4e_metal_unregister(q4e_metal * g, const void * ptr, size_t len);
 
-// the weight types with a GPU kernel: Q8_0, Q4_K, Q5_K, IQ4_XS, BF16, F16, F32
+// the weight types with a GPU kernel: Q8_0, Q4_K, Q5_K, Q6_K, IQ4_XS, BF16, F16, F32
 bool q4e_metal_supports(uint32_t type);
 
 // y[t * y_stride + r] = dot(row r of w, x + t * x_stride) for r < n_rows, t < n_in; n_cols must be a multiple of 32

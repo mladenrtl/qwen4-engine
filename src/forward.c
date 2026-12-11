@@ -345,15 +345,59 @@ static void mvb(q4e_ctx * c, const wt * w, const float * x, size_t sx, float * y
 // hyper-connections: hc residual streams in place of layer norms
 //
 
-// mixes the streams of every token into one input in c->mixed; inject [T][MAX_HC] are the scatter weights of the block output, or NULL
-static void hc_mix(q4e_ctx * c, const wt * w_norm, const wt * w_down, const wt * w_up, int T, float * inject, int il) {
-    const int     ne = c->n_embd, hc = c->hc, hd = c->hc_dim;
-    const float * gamma = w_norm->data;
-    for (int t = 0; t < T; t++) {
-        for (int s = 0; s < hc; s++) {
-            rms_norm(c->res + (size_t) t * hd + s * ne, gamma + s * ne, c->xn + (size_t) t * hd + s * ne, ne, c->eps);
+typedef struct {
+    q4e_ctx *     c;
+    const float * gamma;  // hc_mix: the norm weights
+    const float * inject; // hc_combine: the stream weights
+} hc_ctx;
+
+// the per-token loops of the hyper-connections, split over the threads by token; each token is computed exactly as before
+static void hc_norm_task(void * vctx, int begin, int end, int thread) {
+    (void) thread;
+    const hc_ctx * h  = vctx;
+    q4e_ctx *      c  = h->c;
+    const int      ne = c->n_embd, hd = c->hc_dim;
+    for (int t = begin; t < end; t++) {
+        for (int s = 0; s < c->hc; s++) {
+            rms_norm(c->res + (size_t) t * hd + s * ne, h->gamma + s * ne, c->xn + (size_t) t * hd + s * ne, ne, c->eps);
         }
     }
+}
+
+static void hc_gate_task(void * vctx, int begin, int end, int thread) {
+    (void) thread;
+    const hc_ctx * h  = vctx;
+    q4e_ctx *      c  = h->c;
+    const int      ne = c->n_embd, hc = c->hc, hd = c->hc_dim;
+    for (int t = begin; t < end; t++) {
+        const float * xn = c->xn + (size_t) t * hd, * gate = c->gate + (size_t) t * hd;
+        float *       mixed = c->mixed + (size_t) t * ne;
+        for (int i = 0; i < ne; i++) {
+            float sum = 0;
+            for (int s = 0; s < hc; s++) {
+                sum += xn[s * ne + i] * sigmoidf(gate[s * ne + i]);
+            }
+            mixed[i] = sum / (float) hc;
+        }
+    }
+}
+
+static void hc_combine_task(void * vctx, int begin, int end, int thread) {
+    (void) thread;
+    const hc_ctx * h = vctx;
+    q4e_ctx *      c = h->c;
+    for (int t = begin; t < end; t++) {
+        for (int s = 0; s < c->hc; s++) {
+            axpy(c->res + (size_t) t * c->hc_dim + s * c->n_embd, 2.0f * sigmoidf(h->inject[t * MAX_HC + s]), c->blk + (size_t) t * c->n_embd, c->n_embd);
+        }
+    }
+}
+
+// mixes the streams of every token into one input in c->mixed; inject [T][MAX_HC] are the scatter weights of the block output, or NULL
+static void hc_mix(q4e_ctx * c, const wt * w_norm, const wt * w_down, const wt * w_up, int T, float * inject, int il) {
+    const int ne = c->n_embd, hc = c->hc, hd = c->hc_dim;
+    hc_ctx    h  = { c, w_norm->data, NULL };
+    q4e_pool_run(c->pool, T, 4, hc_norm_task, &h);
     tap(c, "hc_norm", il, c->xn, hd);
 
     // the low-rank rows, then one inject row per stream
@@ -377,27 +421,14 @@ static void hc_mix(q4e_ctx * c, const wt * w_norm, const wt * w_down, const wt *
     mvb(c, w_up, c->big, BIG, c->gate, (size_t) hd, T);
     tap(c, "hc_gate", il, c->gate, hd);
 
-    for (int t = 0; t < T; t++) {
-        const float * xn = c->xn + (size_t) t * hd, * gate = c->gate + (size_t) t * hd;
-        float *       mixed = c->mixed + (size_t) t * ne;
-        for (int i = 0; i < ne; i++) {
-            float sum = 0;
-            for (int s = 0; s < hc; s++) {
-                sum += xn[s * ne + i] * sigmoidf(gate[s * ne + i]);
-            }
-            mixed[i] = sum / (float) hc;
-        }
-    }
+    q4e_pool_run(c->pool, T, 4, hc_gate_task, &h);
     tap(c, "hc_mixed", il, c->mixed, ne);
 }
 
 // every stream adds the block output in c->blk, scaled by its own weight
 static void hc_combine(q4e_ctx * c, int T, const float * inject, int il) {
-    for (int t = 0; t < T; t++) {
-        for (int s = 0; s < c->hc; s++) {
-            axpy(c->res + (size_t) t * c->hc_dim + s * c->n_embd, 2.0f * sigmoidf(inject[t * MAX_HC + s]), c->blk + (size_t) t * c->n_embd, c->n_embd);
-        }
-    }
+    hc_ctx h = { c, NULL, inject };
+    q4e_pool_run(c->pool, T, 4, hc_combine_task, &h);
     tap(c, "hc_combine", il, c->res, c->hc_dim);
 }
 
