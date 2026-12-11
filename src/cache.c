@@ -74,6 +74,7 @@ struct q4e_cache {
     bool            stop;
     int             pend_layer; // layer of the request whose reads are running, -1 if none
     bool            fail_next;  // tests: the next request's reads fail
+    bool            pend_prefetch; // the pending reads are a prefetch (q4e_cache_prefetch), not a request
 };
 
 static uint64_t now_ns(void) {
@@ -407,7 +408,45 @@ static void drop_jobs(q4e_cache * c, int layer) {
     c->n_jobs = 0;
 }
 
+bool q4e_cache_prefetch(q4e_cache * c, int layer) {
+    if (layer < 0 || layer >= c->n_layers || c->pend_layer >= 0) {
+        return false;
+    }
+    const q4e_cache_layer * l    = &c->layers[layer];
+    pool_t *                pool = &c->pools[c->layer_pool[layer]];
+    int32_t *               map  = c->map[layer];
+    // the slots taken here belong to a new epoch, so the ring does not hand out the same slot twice in this prefetch
+    c->epoch++;
+    c->n_jobs = 0;
+    for (int32_t e = 0; e < l->n_expert; e++) {
+        if (map[e] >= 0) {
+            continue;
+        }
+        // like a stream-mode miss, but residents are never evicted for a guess: when the ring is full the prefetch stops
+        int32_t s = c->n_res[layer] < pool->quota && pool->n_used < pool->n_slots - pool->n_stream ? alloc_slot(c, pool) : ring_slot(c, pool);
+        if (s < 0 || c->n_jobs + Q4E_EXPERT_PARTS > c->jobs_cap) {
+            break;
+        }
+        pool->slots[s] = (slot_t) { layer, e, 0, c->epoch };
+        map[e]         = s;
+        c->n_res[layer]++;
+        for (int p = 0; p < Q4E_EXPERT_PARTS; p++) {
+            c->jobs[c->n_jobs++] = (job_t) { layer, e, p, pool->slab + (size_t) s * pool->slot_bytes };
+        }
+        c->stats.prefetched++;
+        c->stats.read_bytes += l->bytes[0] + l->bytes[1] + l->bytes[2];
+    }
+    c->pend_layer    = layer;
+    c->pend_prefetch = true;
+    start_jobs(c);
+    return true;
+}
+
 bool q4e_cache_start(q4e_cache * c, int layer, const int32_t * ids, int n, const uint8_t ** out, bool * fresh, bool stream) {
+    // a prefetch still reading is waited for here; if it failed, its experts are read again below as misses
+    if (c->pend_layer >= 0 && c->pend_prefetch) {
+        q4e_cache_finish(c);
+    }
     if (layer < 0 || layer >= c->n_layers || c->pend_layer >= 0) {
         return false;
     }
@@ -421,6 +460,12 @@ bool q4e_cache_start(q4e_cache * c, int layer, const int32_t * ids, int n, const
     }
     c->epoch++;
     c->n_jobs = 0;
+    // every cached expert of the request is marked first, so a miss below cannot take the slot of one needed later
+    for (int i = 0; i < n; i++) {
+        if (ids[i] >= 0 && ids[i] < l->n_expert && map[ids[i]] >= 0) {
+            pool->slots[map[ids[i]]].epoch = c->epoch;
+        }
+    }
     bool ok = true;
     for (int i = 0; i < n && ok; i++) {
         int32_t e = ids[i];
@@ -485,8 +530,9 @@ bool q4e_cache_finish(q4e_cache * c) {
     }
     const int layer = c->pend_layer;
     c->pend_layer   = -1;
-    // a test can make the next request with reads fail, as after a disk error
-    const bool fail = c->fail_next && c->n_jobs > 0;
+    // a test can make the next request with reads fail, as after a disk error (a prefetch does not count)
+    const bool fail = c->fail_next && c->n_jobs > 0 && !c->pend_prefetch;
+    c->pend_prefetch = false;
     if (!wait_jobs(c) || fail) {
         c->fail_next = c->fail_next && !fail;
         drop_jobs(c, layer);

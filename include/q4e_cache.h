@@ -21,6 +21,7 @@ typedef struct {
     uint64_t misses;
     uint64_t evictions;   // experts dropped by the clock
     uint64_t ring_reuse;  // stream-ring slots overwritten (long prompt chunks, see q4e_cache_start)
+    uint64_t prefetched;  // experts read ahead by q4e_cache_prefetch; a later request counts them as hits
     uint64_t read_bytes;
     uint64_t read_ns; // wall time spent waiting for the reads (not reads that ran during other work)
 } q4e_cache_stats;
@@ -50,6 +51,11 @@ const q4e_cache_layer * q4e_cache_layer_info(const q4e_cache * c, int layer);
 q4e_cache_stats         q4e_cache_get_stats(const q4e_cache * c);
 size_t                  q4e_cache_bytes(const q4e_cache * c);  // size of the wired block
 const uint8_t *         q4e_cache_slab(const q4e_cache * c);   // its start: every slot lies in it
+
+// starts reading every expert of the layer that is not cached, as in stream mode but without evicting residents, and returns at
+// once; the next q4e_cache_start waits for these reads first. For long prompt chunks, which use nearly every expert: called
+// for layer L + 1 when layer L's experts are done, the reads run while the layer's attention and mixing are computed
+bool q4e_cache_prefetch(q4e_cache * c, int layer);
 
 // for tests: the next request's reads fail as if the disk returned an error
 void q4e_cache_fail_next(q4e_cache * c);

@@ -1525,6 +1525,11 @@ static bool eval_chunk_(q4e_ctx * c, const int32_t * tokens, int T, bool want_lo
         if (!layer_ffn(c, l, T, il)) {
             return false;
         }
+        // a long chunk uses nearly every expert of the next layer too: its missing experts are read while that layer's
+        // attention and mixing run (TASKS.md 4.2 stage 4a)
+        if (T >= 128 && il + 1 < c->n_layer) {
+            q4e_cache_prefetch(c->m->cache, il + 1);
+        }
         t1 = tnow();
         hc_combine(c, T, inject, il);
         c->prof.hc += tnow() - t1;
