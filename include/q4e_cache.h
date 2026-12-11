@@ -39,7 +39,10 @@ bool q4e_cache_get(q4e_cache * c, int layer, const int32_t * ids, int n, const u
 // the same in two steps, to compute with the cached experts while the missing ones are read: start gives the slots
 // at once and, if fresh is not NULL, marks in fresh[i] the experts whose slots are still being filled; finish waits
 // for those reads (a slot marked fresh may not be read before it returns true); one request at a time
-bool q4e_cache_start(q4e_cache * c, int layer, const int32_t * ids, int n, const uint8_t ** out, bool * fresh);
+// stream: the request is one of a series that uses nearly every expert of every layer (a long prompt chunk), a cycle in which
+// any eviction drops what is needed next; then each layer keeps a fixed share of residents and the other missing experts
+// go through a ring of slots at the end of the pool, so the residents stay
+bool q4e_cache_start(q4e_cache * c, int layer, const int32_t * ids, int n, const uint8_t ** out, bool * fresh, bool stream);
 bool q4e_cache_finish(q4e_cache * c);
 
 const q4e_cache_layer * q4e_cache_layer_info(const q4e_cache * c, int layer);

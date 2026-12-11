@@ -830,7 +830,8 @@ static bool layer_ffn(q4e_ctx * c, layer_t * l, int T, int il) {
     // the cached experts and the shared expert are computed while the missing experts are read
     const uint8_t * slots[256];
     bool            fresh[256];
-    if (!q4e_cache_start(c->m->cache, il, uid, n_u, slots, fresh)) {
+    // a long chunk uses nearly all experts of every layer: the cache streams instead of evicting (TASKS.md 4.2 stage 3)
+    if (!q4e_cache_start(c->m->cache, il, uid, n_u, slots, fresh, T >= 128)) {
         return false;
     }
     int order[256], n_hit = 0;
