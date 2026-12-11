@@ -6,15 +6,16 @@
 
 Runs **Qwen4-35B-A3B** on a MacBook in **under 10 GB of memory**, in plain C with no dependencies.
 
-The model is 32 GB on disk. Only about 3B parameters are active per token, so the engine keeps the dense weights in RAM and reads the 8 experts each token needs from the SSD, through a cache that catches about 94% of them.
+The model is 32 GB on disk. Only about 3B parameters are active per token, so the engine keeps the dense weights in RAM and reads the 8 experts each token needs from the SSD, through a cache that catches about 93% of them. Long prompts run on the GPU (Metal) in chunks of 512 tokens, straight from the same memory; generation runs on the CPU.
 
 | On an M3 Pro, 36 GB | qwen4-engine | llama.cpp |
 |---|---|---|
-| Generation | 18–20 tok/s | 12.3 tok/s |
-| Prompt | 22–25 tok/s | 9.7 tok/s (25-token prompt) |
-| Memory | 9.9 GiB | 17.6 GB |
+| Prompt, 2,666 tokens | 77–85 tok/s (GPU), 26–27 tok/s (`--no-gpu`) | |
+| Prompt, about 5,000 tokens | 80 tok/s (5,332 tokens) | 143 tok/s (4,096 tokens) |
+| Generation | 15–18 tok/s (18–20 with `--no-gpu`) | 12.3 tok/s |
+| Memory | 9.9 GiB | 17.6–18.1 GB |
 
-llama.cpp ran with Metal, experts on the CPU through mmap and an 8K context. Memory is peak resident memory for the engine and macOS's peak footprint for llama.cpp, as each tool reports it. The ranges come from several runs; the tables further down show single runs.
+llama.cpp ran with Metal and experts on the CPU through mmap (its prompt test with `llama-bench`, batches of 512). Memory is peak resident memory for the engine and macOS's peak footprint for llama.cpp, as each tool reports it. The ranges come from several runs; generation is lowest right after a long GPU prompt, when the chip is warm, and the GPU build's expert cache is about 0.3 GiB smaller. The tables further down show single runs.
 
 ```mermaid
 flowchart LR
@@ -22,12 +23,14 @@ flowchart LR
     E["Experts<br/>256 per layer"]
   end
   subgraph RAM["RAM: under 10 GB"]
-    D["Dense weights + buffers<br/>about 2.5 GiB"]
-    C["Expert cache<br/>7.4 GiB at the default budget"]
+    D["Dense weights + buffers<br/>about 2.8 GiB"]
+    C["Expert cache<br/>7.1 GiB at the default budget"]
   end
   E -- "miss: read from SSD" --> C
-  C -- "8 experts per token<br/>about 94% cache hits" --> F["Forward pass<br/>(CPU, NEON)"]
+  C -- "8 experts per token<br/>about 93% cache hits" --> F["Generation<br/>(CPU, NEON)"]
+  C -- "long prompts, shared memory" --> G["Prompts in 512-token chunks<br/>(GPU, Metal)"]
   D --> F
+  D --> G
 ```
 
 <!-- demo GIF: record with `vhs docs/demo.tape`, then uncomment
@@ -36,7 +39,7 @@ flowchart LR
 
 ## Requirements
 
-- An Apple Silicon Mac and Apple clang (`xcode-select --install`)
+- An Apple Silicon Mac and Apple clang (`xcode-select --install`); the GPU path needs an M1 or later and was measured on an M3 Pro (`make METAL=0` builds without it)
 - About 32 GiB free on the SSD for the model
 - RAM: tested on 36 GB with the default 10 GB budget, and on 16 GB with `--limit 9` (see [Tuning memory and context](#tuning-memory-and-context))
 
@@ -86,6 +89,7 @@ Other options include `-s SYSTEM`, `-n MAX_TOKENS`, `--greedy`, `--ctx N` and `-
 - A request that continues the previous conversation reuses its context. Any other request resumes from the longest saved state with the same beginning.
 - `--snapshot-gb N` limits the disk used by saved states (default 4, `0` turns them off).
 - `--api-key KEY` requires a key.
+- `--no-gpu` keeps prompts on the CPU; the first line the server prints says where prompts run.
 
 ```sh
 curl -s localhost:18081/v1/chat/completions -H 'Content-Type: application/json' \
@@ -113,18 +117,22 @@ pi --provider my-provider --model qwen4 --thinking off
 ```
 
 > [!TIP]
-> The first pi session reads pi's system prompt and tools (about 6,000 tokens), which takes about 4–5 minutes. The server saves its state after that part, so later sessions with the same start begin in a few seconds, also after a restart. Within a session, each turn only reads the new messages.
+> The first pi session reads pi's system prompt and tools (about 6,000–7,000 tokens), which takes about 1.5 minutes on the GPU (a 7,241-token prompt: 88 s; 4–5 minutes with `--no-gpu`). The server saves its state after that part, so later sessions with the same start begin in a few seconds, also after a restart. Within a session, each turn only reads the new messages. pi puts project files such as `AGENTS.md` or `CLAUDE.md` into its system prompt, so after editing one, the next session reads the rest of its prompt again.
 
 ## Tuning memory and context
 
 ### Memory budget (`--limit`)
 
-`--limit GB` sets the memory budget (default 10) for every tool. About 2.5 GiB is fixed (dense weights and buffers); the rest goes to the expert cache, so a smaller budget means more SSD reads:
+`--limit GB` sets the memory budget (default 10) for every tool. About 2.8 GiB is fixed (dense weights and buffers, 2.5 GiB with `--no-gpu`); the rest goes to the expert cache, so a smaller budget means more SSD reads:
 
 | Budget | Expert cache | Prompt | Generation | Peak memory |
 |---|---|---|---|---|
-| 10 GB (default) | 7.4 GiB | 22.8 tok/s | 18.2 tok/s | 9.9 GiB |
-| `--limit 5` | 2.4 GiB | 15.1 tok/s | 11.3 tok/s | 4.9 GiB |
+| 10 GB (default) | 7.1 GiB | 79.2 tok/s | 14.7 tok/s | 9.9 GiB |
+| `--limit 5` | 2.1 GiB | 70.4 tok/s | 9.9 tok/s | 4.9 GiB |
+| 10 GB, `--no-gpu` | 7.4 GiB | 22.8 tok/s | 18.2 tok/s | 9.9 GiB |
+| `--limit 5 --no-gpu` | 2.4 GiB | 15.1 tok/s | 11.3 tok/s | 4.9 GiB |
+
+A small budget hurts prompts much less on the GPU: a 512-token chunk uses nearly every expert, so each one read from the SSD serves many tokens.
 
 > [!TIP]
 > Use `--limit 9` on a 16 GB Mac. Above it the hit rate still rises, but macOS is left too little memory and speed drops; at 10 GB the expert cache can no longer be locked in memory.
@@ -132,7 +140,7 @@ pi --provider my-provider --model qwen4 --thinking off
 <details>
 <summary>Measured on a 16 GB Mac</summary>
 
-M4 MacBook Air with 16 GB, same prompt, greedy sampling, 150 generated tokens:
+M4 MacBook Air with 16 GB, same prompt, greedy sampling, 150 generated tokens (measured before the GPU path existed):
 
 | Setting | Generation | Expert cache hits |
 |---|---|---|
@@ -146,7 +154,7 @@ M4 MacBook Air with 16 GB, same prompt, greedy sampling, 150 generated tokens:
 
 ### Longer context (`--ctx`)
 
-The attention cache takes room from the expert cache (24 KB per token of `--ctx`), so a larger context means more SSD reads. `q4e-chat` and `q4e-server` default to 8,192 tokens:
+The attention cache takes room from the expert cache (24 KB per token of `--ctx`), so a larger context means more SSD reads. `q4e-chat` and `q4e-server` default to 8,192 tokens. The speeds below were measured on the CPU path; with the GPU, `--ctx 32768` reads prompts at about 81 tok/s (6.4 GiB cache):
 
 | Context | Expert cache | Speed |
 |---|---|---|
@@ -159,19 +167,27 @@ The attention cache takes room from the expert cache (24 KB per token of `--ctx`
 
 ## How it works
 
-`TASKS.md` holds the design decisions and every measurement: the expert cache, the NEON kernels, batched prompts, sparse attention, the checks against llama.cpp, and the server and snapshot work.
+`TASKS.md` holds the design decisions and every measurement: the expert cache, the NEON kernels, batched prompts, sparse attention, the checks against llama.cpp, the server and snapshot work, and the GPU path (task 4.2).
+
+The GPU path in short:
+- With a GPU, prompts run in chunks of 512 tokens. Every matrix product with 16 or more inputs runs on the GPU, the experts included, straight from the expert cache's memory (no copies).
+- During long chunks the cache keeps a fixed set of experts and streams the rest through a few reused slots, because a chunk uses nearly every expert.
+- The GPU rounds weights and inputs to half precision, as llama.cpp's Metal backend does; against llama.cpp the GPU path agrees on the next token at 123 of 133 positions of a long prompt (the CPU path: 119).
 
 ## Tests
 
 ```sh
-make test MODEL="$M ${M/00001-of/00002-of}"   # kernels, tokenizer, chat format
+make test MODEL="$M ${M/00001-of/00002-of}"   # kernels, GPU kernels, tokenizer, chat format
 make test-server MODEL=$M                     # server over HTTP
 make test-snapshot MODEL=$M                   # a resumed sequence gives the same logits
+MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 ./build/test-metal $M   # GPU kernels with Metal's memory checks
 ```
+
+`make` builds the tools; the tests are built by their own targets above (or `make build/test-metal`).
 
 ## Acknowledgements
 
-This engine would not exist without [llama.cpp](https://github.com/ggml-org/llama.cpp) and ggml: the model graph, the quantization formats and the tokenizer rules follow them, and every result here was checked against llama.cpp output. Thanks also to Qwen for the model and to Unsloth for the GGUF quantizations. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for what is derived from where.
+This engine would not exist without [llama.cpp](https://github.com/ggml-org/llama.cpp) and ggml: the model graph, the quantization formats and the tokenizer rules follow them, the GPU matrix kernels are adapted from ggml's Metal kernels, and every result here was checked against llama.cpp output. Thanks also to Qwen for the model and to Unsloth for the GGUF quantizations. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for what is derived from where.
 
 ## License
 
