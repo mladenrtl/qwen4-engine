@@ -25,3 +25,22 @@ bool q4e_metal_supports(uint32_t type);
 // by a power of two, so large inputs do not overflow; n_in is at most 4096; waits for the result
 bool q4e_metal_matmul(q4e_metal * g, uint32_t type, const void * w, int n_cols, int n_rows, int n_in, const float * x, size_t x_stride,
                       float * y, size_t y_stride);
+
+// one expert of a layer for q4e_metal_moe: its gate, up and down weights as byte offsets from w, and its pairs
+typedef struct {
+    uint64_t w_off[3];
+    int32_t  first; // pairs first .. first + count - 1, in the pair order of idx
+    int32_t  count;
+} q4e_metal_expert;
+
+// the experts of one layer for a chunk of T tokens, on the GPU:
+//   gate[p] = W_gate(e) x[tok(p)], up[p] = W_up(e) x[tok(p)], gate[p] = silu(gate[p]) * up[p], out[slot(p)] = W_down(e) gate[p]
+// for every pair p of every expert e in table; idx holds three arrays of n_pairs: tok(p), p itself, and slot(p) (the output row,
+// t * n_used + k); type[3] are the weight types of gate, up and down; x has rows of n_embd floats, gate and up rows of n_ff,
+// out rows of n_embd; w, table, idx, x, gate, up and out must lie in registered memory; max_count is the most pairs of one
+// expert; with wait false the work is committed and the call returns at once (see q4e_metal_wait)
+bool q4e_metal_moe(q4e_metal * g, const uint32_t type[3], const void * w, int n_embd, int n_ff, const q4e_metal_expert * table, int n_exp,
+                   int max_count, const int32_t * idx, int n_pairs, const float * x, int T, float * gate, float * up, float * out, bool wait);
+
+// waits for the work q4e_metal_moe committed without waiting; true if there was none or it succeeded
+bool q4e_metal_wait(q4e_metal * g);

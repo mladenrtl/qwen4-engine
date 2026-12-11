@@ -33,6 +33,16 @@ bool q4e_metal_matmul(q4e_metal * g, uint32_t type, const void * w, int n_cols, 
     (void) g, (void) type, (void) w, (void) n_cols, (void) n_rows, (void) n_in, (void) x, (void) x_stride, (void) y, (void) y_stride;
     return false;
 }
+bool q4e_metal_moe(q4e_metal * g, const uint32_t type[3], const void * w, int n_embd, int n_ff, const q4e_metal_expert * table, int n_exp,
+                   int max_count, const int32_t * idx, int n_pairs, const float * x, int T, float * gate, float * up, float * out, bool wait) {
+    (void) g, (void) type, (void) w, (void) n_embd, (void) n_ff, (void) table, (void) n_exp, (void) max_count, (void) idx, (void) n_pairs;
+    (void) x, (void) T, (void) gate, (void) up, (void) out, (void) wait;
+    return false;
+}
+bool q4e_metal_wait(q4e_metal * g) {
+    (void) g;
+    return false;
+}
 
 #else
 
@@ -51,6 +61,16 @@ typedef struct {
 } mm_args; // q4e_mm_args in the shader
 
 typedef struct {
+    int32_t  n_cols;
+    int32_t  n_rows;
+    int32_t  part;
+    int32_t  pad;
+    uint64_t row_bytes;
+    uint64_t x_stride;
+    uint64_t y_stride;
+} mm_id_args; // q4e_mm_id_args in the shader
+
+typedef struct {
     uintptr_t base;
     size_t    len;
 } region;
@@ -65,6 +85,9 @@ struct q4e_metal {
     void *   mm[N_MM];  // id<MTLComputePipelineState> per type, in the order of mm_types
     void *   row_scale; // id<MTLComputePipelineState>
     void *   row_unscale;
+    void *   mm_id[N_MM]; // id<MTLComputePipelineState> per type, experts
+    void *   swiglu;
+    void *   last;        // id<MTLCommandBuffer> committed by q4e_metal_moe without waiting, or NULL
     void *   scale;     // id<MTLBuffer> [MAX_IN] scales of the input rows of the product in work
     void *   bufs[MAX_REGIONS];
     region   regions[MAX_REGIONS]; // sorted by base
@@ -122,9 +145,15 @@ q4e_metal * q4e_metal_create(char * err, size_t err_size) {
             }
             g->mm[i] = (__bridge_retained void *) ps;
         }
-        const char * aux[2] = { "q4e_row_scale", "q4e_row_unscale" };
-        void **      dst[2] = { &g->row_scale, &g->row_unscale };
-        for (int i = 0; i < 2; i++) {
+        const char * aux[3 + N_MM] = { "q4e_row_scale", "q4e_row_unscale", "q4e_swiglu" };
+        void **      dst[3 + N_MM] = { &g->row_scale, &g->row_unscale, &g->swiglu };
+        char         names[N_MM][32];
+        for (int i = 0; i < N_MM; i++) {
+            snprintf(names[i], sizeof(names[i]), "q4e_mm_id_%s", mm_names[i] + strlen("q4e_mm_"));
+            aux[3 + i] = names[i];
+            dst[3 + i] = &g->mm_id[i];
+        }
+        for (int i = 0; i < 3 + N_MM; i++) {
             id<MTLFunction>             fn = [lib newFunctionWithName:[NSString stringWithUTF8String:aux[i]]];
             id<MTLComputePipelineState> ps = fn ? [dev newComputePipelineStateWithFunction:fn error:&e] : nil;
             if (!ps) {
@@ -157,10 +186,16 @@ void q4e_metal_free(q4e_metal * g) {
             CFBridgingRelease(g->mm[i]);
         }
     }
-    void * other[3] = { g->row_scale, g->row_unscale, g->scale };
-    for (int i = 0; i < 3; i++) {
+    q4e_metal_wait(g);
+    void * other[4] = { g->row_scale, g->row_unscale, g->scale, g->swiglu };
+    for (int i = 0; i < 4; i++) {
         if (other[i]) {
             CFBridgingRelease(other[i]);
+        }
+    }
+    for (int i = 0; i < N_MM; i++) {
+        if (g->mm_id[i]) {
+            CFBridgingRelease(g->mm_id[i]);
         }
     }
     if (g->queue) {
@@ -293,6 +328,111 @@ bool q4e_metal_matmul(q4e_metal * g, uint32_t type, const void * w, int n_cols, 
         [cb commit];
         [cb waitUntilCompleted];
         return cb.status == MTLCommandBufferStatusCompleted;
+    }
+}
+
+// binds buffer index i to host pointer p, which lies in a registered region
+static bool bind(q4e_metal * g, id<MTLComputeCommandEncoder> enc, const void * p, size_t n, int i) {
+    const int r = find_region(g, p, n);
+    if (r < 0) {
+        return false;
+    }
+    [enc setBuffer:(__bridge id<MTLBuffer>) g->bufs[r] offset:(uintptr_t) p - g->regions[r].base atIndex:(NSUInteger) i];
+    return true;
+}
+
+bool q4e_metal_wait(q4e_metal * g) {
+    if (!g || !g->last) {
+        return true;
+    }
+    id<MTLCommandBuffer> cb = CFBridgingRelease(g->last);
+    g->last                 = NULL;
+    [cb waitUntilCompleted];
+    return cb.status == MTLCommandBufferStatusCompleted;
+}
+
+bool q4e_metal_moe(q4e_metal * g, const uint32_t type[3], const void * w, int n_embd, int n_ff, const q4e_metal_expert * table, int n_exp,
+                   int max_count, const int32_t * idx, int n_pairs, const float * x, int T, float * gate, float * up, float * out, bool wait) {
+    const int k0 = mm_index(type[0]), k1 = mm_index(type[1]), k2 = mm_index(type[2]);
+    if (!g || k0 < 0 || k1 < 0 || k2 < 0 || n_embd % 32 != 0 || n_ff % 32 != 0 || n_exp <= 0 || max_count <= 0 || n_pairs > MAX_IN ||
+        T > MAX_IN || T <= 0 || !q4e_metal_wait(g)) {
+        return n_exp == 0;
+    }
+    const size_t rb_in  = (size_t) q4e_type_bytes(type[0], (uint64_t) n_embd);
+    const size_t rb_out = (size_t) q4e_type_bytes(type[2], (uint64_t) n_ff);
+    @autoreleasepool {
+        id<MTLCommandQueue>          q   = (__bridge id<MTLCommandQueue>) g->queue;
+        id<MTLCommandBuffer>         cb  = [q commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        id<MTLBuffer>                bs  = (__bridge id<MTLBuffer>) g->scale;
+        const size_t                 np  = (size_t) n_pairs;
+        // the weights: one region holds the whole slab, so binding its start covers every offset in the table
+        const int rw = find_region(g, w, 1);
+        bool      ok = rw >= 0;
+
+        // scales of the input rows (tokens)
+        const mm_args sa = { n_embd, 0, T, 0, sizeof(float) * (size_t) n_embd, 0 };
+        [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>) g->row_scale];
+        [enc setBytes:&sa length:sizeof(sa) atIndex:0];
+        ok = ok && bind(g, enc, x, sizeof(float) * (size_t) T * (size_t) n_embd, 1);
+        [enc setBuffer:bs offset:0 atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger) T, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        // gate and up: pair p reads token idx[p], writes row p
+        for (int part = 0; part < 2 && ok; part++) {
+            const mm_id_args a = { n_embd, n_ff, part, 0, rb_in, sizeof(float) * (size_t) n_embd, (uint64_t) n_ff };
+            [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>) g->mm_id[part ? k1 : k0]];
+            [enc setBytes:&a length:sizeof(a) atIndex:0];
+            [enc setBuffer:(__bridge id<MTLBuffer>) g->bufs[rw] offset:0 atIndex:1];
+            ok = bind(g, enc, x, sizeof(float) * (size_t) T * (size_t) n_embd, 2) && bind(g, enc, part ? up : gate, sizeof(float) * np * (size_t) n_ff, 3);
+            [enc setBuffer:bs offset:0 atIndex:4];
+            ok = ok && bind(g, enc, table, sizeof(q4e_metal_expert) * (size_t) n_exp, 5) && bind(g, enc, idx, sizeof(int32_t) * np, 6) &&
+                 bind(g, enc, idx + np, sizeof(int32_t) * np, 7);
+            [enc setThreadgroupMemoryLength:8192 atIndex:0];
+            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger) (max_count + 31) / 32, (NSUInteger) (n_ff + 63) / 64, (NSUInteger) n_exp)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
+
+        // gate = silu(gate) * up, for the pairs of these experts only
+        const mm_id_args as = { n_ff, 0, 0, 0, 0, 0, 0 };
+        [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>) g->swiglu];
+        [enc setBytes:&as length:sizeof(as) atIndex:0];
+        ok = ok && bind(g, enc, table, sizeof(q4e_metal_expert) * (size_t) n_exp, 1) && bind(g, enc, gate, sizeof(float) * np * (size_t) n_ff, 2) &&
+             bind(g, enc, up, sizeof(float) * np * (size_t) n_ff, 3);
+        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger) n_exp, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        // scales of the down inputs (pairs), then down: pair p reads row p, writes row idx[2 * np + p]
+        const mm_args sd = { n_ff, 0, n_pairs, 0, sizeof(float) * (size_t) n_ff, 0 };
+        [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>) g->row_scale];
+        [enc setBytes:&sd length:sizeof(sd) atIndex:0];
+        ok = ok && bind(g, enc, gate, sizeof(float) * np * (size_t) n_ff, 1);
+        [enc setBuffer:bs offset:0 atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(np, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        const mm_id_args ad = { n_ff, n_embd, 2, 0, rb_out, sizeof(float) * (size_t) n_ff, (uint64_t) n_embd };
+        [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>) g->mm_id[k2]];
+        [enc setBytes:&ad length:sizeof(ad) atIndex:0];
+        if (ok) {
+            [enc setBuffer:(__bridge id<MTLBuffer>) g->bufs[rw] offset:0 atIndex:1];
+        }
+        ok = ok && bind(g, enc, gate, sizeof(float) * np * (size_t) n_ff, 2) && bind(g, enc, out, sizeof(float) * np * (size_t) n_embd, 3);
+        [enc setBuffer:bs offset:0 atIndex:4];
+        ok = ok && bind(g, enc, table, sizeof(q4e_metal_expert) * (size_t) n_exp, 5) && bind(g, enc, idx + np, sizeof(int32_t) * np, 6) &&
+             bind(g, enc, idx + 2 * np, sizeof(int32_t) * np, 7);
+        [enc setThreadgroupMemoryLength:8192 atIndex:0];
+        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger) (max_count + 31) / 32, (NSUInteger) (n_embd + 63) / 64, (NSUInteger) n_exp)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc endEncoding];
+        if (!ok) {
+            return false; // nothing committed: a buffer was not registered
+        }
+        [cb commit];
+        if (wait) {
+            [cb waitUntilCompleted];
+            return cb.status == MTLCommandBufferStatusCompleted;
+        }
+        g->last = (__bridge_retained void *) cb;
+        return true;
     }
 }
 

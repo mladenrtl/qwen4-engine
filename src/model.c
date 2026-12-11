@@ -206,6 +206,11 @@ q4e_model * q4e_model_open(const char * path, const char * ple_path, const q4e_p
         snprintf(err, err_size, "cannot create the expert cache of %.1f GiB", cache_bytes / 1073741824.0);
         goto fail;
     }
+    // the GPU computes long chunks' experts straight from the cache slots
+    m->gpu_experts = m->gpu && q4e_metal_register(m->gpu, q4e_cache_slab(m->cache), q4e_cache_bytes(m->cache));
+    if (m->gpu && !m->gpu_experts) {
+        fprintf(stderr, "q4e: cannot share the expert cache with the GPU, experts run on the CPU\n");
+    }
     free(layers);
     return m;
 

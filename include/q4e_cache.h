@@ -48,4 +48,5 @@ bool q4e_cache_finish(q4e_cache * c);
 const q4e_cache_layer * q4e_cache_layer_info(const q4e_cache * c, int layer);
 q4e_cache_stats         q4e_cache_get_stats(const q4e_cache * c);
 size_t                  q4e_cache_bytes(const q4e_cache * c);  // size of the wired block
+const uint8_t *         q4e_cache_slab(const q4e_cache * c);   // its start: every slot lies in it
 int32_t                 q4e_cache_n_slots(const q4e_cache * c); // over all pools

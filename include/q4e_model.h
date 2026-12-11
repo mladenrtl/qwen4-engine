@@ -35,6 +35,7 @@ typedef struct {
 
     q4e_cache * cache;
     q4e_metal * gpu;         // NULL: everything on the CPU
+    bool        gpu_experts; // the expert cache is shared with the GPU too
     uint64_t    dense_bytes; // wired
     uint64_t    runtime_reserve;
 } q4e_model;

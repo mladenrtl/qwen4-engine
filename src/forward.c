@@ -121,6 +121,13 @@ struct q4e_ctx {
 
     q4e_metal * gpu;   // NULL: all on the CPU
     int         chunk; // tokens per chunk of a prompt
+
+    // experts on the GPU (with a GPU only): per (token, expert) pair its gate and up rows, three index arrays (token, pair,
+    // output row), and the table of the experts of the layer in work
+    float *            moe_g;   // [chunk * n_used][n_ff]
+    float *            moe_u;
+    int32_t *          moe_idx; // [3][chunk * n_used]
+    q4e_metal_expert * moe_tab; // [256]
     void *      gbuf[16];   // buffers shared with the GPU, unregistered before they are freed
     size_t      gbytes[16];
     int         n_gbuf;
@@ -764,6 +771,43 @@ static void moe_task(void * vctx, int begin, int end, int thread) {
     }
 }
 
+// the GPU form of the experts of a chunk: index arrays and table (experts in the order of order), and the largest pair
+// count of the cached experts (order[0 .. n_hit)) and of the others
+static void moe_gpu_tables(q4e_ctx * c, int il, int T, const uint8_t * const * slots, const int * start, const int16_t * pair_t,
+                           const int16_t * pair_k, const int * order, int n_u, int n_hit, int * max_hit, int * max_rest) {
+    const q4e_cache_layer * info = q4e_cache_layer_info(c->m->cache, il);
+    const uint8_t *         slab = q4e_cache_slab(c->m->cache);
+    const int               np = T * c->n_used;
+    for (int p = 0; p < np; p++) {
+        c->moe_idx[p]          = pair_t[p];
+        c->moe_idx[np + p]     = p;
+        c->moe_idx[2 * np + p] = pair_t[p] * c->n_used + pair_k[p];
+    }
+    *max_hit = *max_rest = 0;
+    for (int i = 0; i < n_u; i++) {
+        const int          u = order[i], n = start[u + 1] - start[u];
+        q4e_metal_expert * e = &c->moe_tab[i];
+        for (int part = 0; part < 3; part++) {
+            e->w_off[part] = (uint64_t) (slots[u] + info->slot_off[part] - slab);
+        }
+        e->first = start[u];
+        e->count = n;
+        int * mx = i < n_hit ? max_hit : max_rest;
+        *mx      = n > *mx ? n : *mx;
+    }
+}
+
+// experts order[i0 .. i1) of the chunk on the GPU, committed without waiting
+static bool moe_gpu_submit(q4e_ctx * c, int il, int T, int i0, int i1, int max_count) {
+    if (i1 <= i0) {
+        return true;
+    }
+    const q4e_cache_layer * info = q4e_cache_layer_info(c->m->cache, il);
+    const uint32_t          type[3] = { info->type[0], info->type[1], info->type[2] };
+    return q4e_metal_moe(c->gpu, type, q4e_cache_slab(c->m->cache), c->n_embd, c->n_ff, c->moe_tab + i0, i1 - i0, max_count, c->moe_idx,
+                         T * c->n_used, c->mixed, T, c->moe_g, c->moe_u, c->exy, false);
+}
+
 // input c->mixed, output c->blk
 static bool layer_ffn(q4e_ctx * c, layer_t * l, int T, int il) {
     const uint64_t t_ffn = tnow();
@@ -847,13 +891,23 @@ static bool layer_ffn(q4e_ctx * c, layer_t * l, int T, int il) {
     }
     const uint64_t t_comp = tnow();
     c->prof.router += t_comp - t_ffn;
-    if (!c->params.exact) {
-        for (int t = 0; t < T; t++) {
-            q4e_xq_set(&c->xq[t], c->mixed + (size_t) t * ne, ne);
-        }
+    // long chunks: the experts run on the GPU, the cached ones first, committed while the shared expert runs and the others
+    // are read; anything the GPU refuses runs on the CPU
+    int  max_hit = 0, max_rest = 0;
+    bool on_gpu  = c->gpu && c->m->gpu_experts && c->moe_tab && T >= GPU_MIN;
+    if (on_gpu) {
+        moe_gpu_tables(c, il, T, slots, start, pair_t, pair_k, order, n_u, n_hit, &max_hit, &max_rest);
+        on_gpu = moe_gpu_submit(c, il, T, 0, n_hit, max_hit);
     }
     moe_ctx m = { c, q4e_cache_layer_info(c->m->cache, il), slots, start, pair_t, pair_k, order };
-    q4e_pool_run(c->pool, n_hit, 1, moe_task, &m);
+    if (!on_gpu) {
+        if (!c->params.exact) {
+            for (int t = 0; t < T; t++) {
+                q4e_xq_set(&c->xq[t], c->mixed + (size_t) t * ne, ne);
+            }
+        }
+        q4e_pool_run(c->pool, n_hit, 1, moe_task, &m);
+    }
     const uint64_t t_sh = tnow();
     c->prof.expert_compute += t_sh - t_comp;
 
@@ -882,7 +936,18 @@ static bool layer_ffn(q4e_ctx * c, layer_t * l, int T, int il) {
     }
     const uint64_t t_rest = tnow();
     c->prof.expert_wait += t_rest - t_wait;
-    if (n_hit < n_u) {
+    if (on_gpu && !(moe_gpu_submit(c, il, T, n_hit, n_u, max_rest) && q4e_metal_wait(c->gpu))) {
+        // the GPU refused or failed: all experts again on the CPU
+        q4e_metal_wait(c->gpu);
+        static bool warned = false;
+        if (!warned) {
+            fprintf(stderr, "q4e: the experts of a chunk failed on the GPU, they run on the CPU\n");
+            warned = true;
+        }
+        on_gpu = false;
+        n_hit  = 0;
+    }
+    if (!on_gpu && n_hit < n_u) {
         // the shared expert used c->xq for its own inputs
         if (!c->params.exact) {
             for (int t = 0; t < T; t++) {
@@ -1288,11 +1353,18 @@ q4e_ctx * q4e_ctx_create(q4e_model * m, const q4e_ctx_params * params, char * er
     c->pair_k     = malloc(sizeof(int16_t) * B * MAX_USED);
     c->ple_rows   = malloc(sizeof(uint64_t) * B * MAX_PLE);
     c->inject     = alloc_f(c, B * MAX_HC);
+    if (c->gpu) {
+        const size_t np = B * (size_t) c->n_used;
+        c->moe_g   = alloc_g(c, np * (size_t) c->n_ff);
+        c->moe_u   = alloc_g(c, np * (size_t) c->n_ff);
+        c->moe_idx = (int32_t *) alloc_g(c, 3 * np);
+        c->moe_tab = (q4e_metal_expert *) alloc_g(c, 256 * sizeof(q4e_metal_expert) / sizeof(float));
+    }
     c->ex         = calloc((size_t) c->n_threads, sizeof(expert_scratch));
     c->bytes     += sizeof(int32_t) * B * (size_t) c->sel_w + (sizeof(int32_t) + 2 * sizeof(int16_t)) * B * MAX_USED + sizeof(uint64_t) * B * MAX_PLE;
     ok = c->res && c->xn && c->gate && c->mixed && c->blk && c->big && c->big2 && c->small && c->exy && c->scores && c->pool_score && c->logits &&
          c->sel && c->r_ids && c->r_w && c->pair_t && c->pair_k && c->ple_rows && c->inject && c->ex && c->kpool > 0 && c->n_expert <= 256 &&
-         c->v_heads <= 128;
+         c->v_heads <= 128 && (!c->gpu || (c->moe_g && c->moe_u && c->moe_idx && c->moe_tab));
     for (size_t t = 0; ok && t < B; t++) {
         ok = q4e_xq_init(&c->xq[t], MAX_COLS);
         c->xq[t].fine = params->fine;
@@ -1376,6 +1448,10 @@ void q4e_ctx_free(q4e_ctx * c) {
     free(c->pair_k);
     free(c->ple_rows);
     free(c->inject);
+    free(c->moe_g);
+    free(c->moe_u);
+    free(c->moe_idx);
+    free(c->moe_tab);
     free(c->logits);
     free(c);
 }

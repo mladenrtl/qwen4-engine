@@ -159,55 +159,23 @@ kernel void q4e_row_unscale(
     }
 }
 
-// one threadgroup of 4 simdgroups computes 64 rows x 32 inputs; weights and inputs go through half precision,
-// the sums are float; each input row is multiplied by its scale first (see q4e_row_scale)
+// the tile loop shared by the products: 64 weight rows (x, one row per thread pair) times 32 inputs (y, one row per
+// thread quad, multiplied by its scale ys) over all columns, summed into the 8 float matrices of the simdgroup
 template<typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread half4x4 &)>
-kernel void q4e_mm(
-        constant q4e_mm_args & args,
-        device const char * src0,
-        device const char * src1,
-        device       float * dst,
-        device const float * scale,
-        threadgroup  char * shmem [[threadgroup(0)]],
-        uint3  tgpig[[threadgroup_position_in_grid]],
-        ushort tiitg[[thread_index_in_threadgroup]],
-        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
-    constexpr int NR0 = 64;
-    constexpr int NR1 = 32;
+inline void mm_tile(device const block_q * x, device const float * y, const float ys, const int n_cols,
+                    threadgroup half * sa, threadgroup half * sb, const ushort tiitg, const ushort sgitg,
+                    thread simdgroup_float8x8 * mc) {
     constexpr int NK  = 32;
     constexpr int NL0 = NK/16;
     constexpr int NL1 = NK/8;
-
-    threadgroup half * sa = (threadgroup half *)(shmem);
-    threadgroup half * sb = (threadgroup half *)(shmem + NR0*NK*sizeof(half));
-
-    const int r0 = tgpig.y*NR0;
-    const int r1 = tgpig.x*NR1;
-
-    const short nr0 = (args.n_rows - r0 < NR0) ? (args.n_rows - r0) : NR0;
-    const short nr1 = (args.n_in   - r1 < NR1) ? (args.n_in   - r1) : NR1;
-
-    // a thread never reads outside the matrix
-    const short lr0 = ((short)tiitg/NL0) < nr0 ? ((short)tiitg/NL0) : nr0 - 1;
-    const short lr1 = ((short)tiitg/NL1) < nr1 ? ((short)tiitg/NL1) : nr1 - 1;
-
     const short il0 = (tiitg % NL0);
     short il = il0;
-
-    device const block_q * x = (device const block_q *)(src0 + args.row_bytes*(r0 + lr0)) + il0/nl;
-
-    const short iy = 8*(tiitg % NL1);
-    device const float * y = (device const float *)(src1 + args.x_stride*(r1 + lr1) + sizeof(float)*iy);
-    const float          ys = scale[r1 + lr1];
-
-    simdgroup_half8x8  ma[4];
-    simdgroup_half8x8  mb[2];
-    simdgroup_float8x8 mc[8];
+    simdgroup_half8x8 ma[4];
+    simdgroup_half8x8 mb[2];
     for (short i = 0; i < 8; i++) {
         mc[i] = make_filled_simdgroup_matrix<float, 8>(0.f);
     }
-
-    for (int loop_k = 0; loop_k < args.n_cols; loop_k += NK) {
+    for (int loop_k = 0; loop_k < n_cols; loop_k += NK) {
         half4x4 temp_a;
         dequantize_func(x, il, temp_a);
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -252,6 +220,55 @@ kernel void q4e_mm(
             lsmb += 4*64;
         }
     }
+}
+
+// writes the tile's 64 x 32 sums to threadgroup memory: row j of input j, 64 floats each
+inline void mm_stage(thread simdgroup_float8x8 * mc, threadgroup char * shmem, const ushort sgitg) {
+    constexpr int NR0 = 64;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float * temp_str = ((threadgroup float *) shmem) + 32*(sgitg&1) + (16*(sgitg >> 1))*NR0;
+    for (short i = 0; i < 8; i++) {
+        simdgroup_store(mc[i], temp_str + 8*(i%4) + 8*NR0*(i/4), NR0, 0, false);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+// one threadgroup of 4 simdgroups computes 64 rows x 32 inputs; weights and inputs go through half precision,
+// the sums are float; each input row is multiplied by its scale first (see q4e_row_scale)
+template<typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread half4x4 &)>
+kernel void q4e_mm(
+        constant q4e_mm_args & args,
+        device const char * src0,
+        device const char * src1,
+        device       float * dst,
+        device const float * scale,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    constexpr int NR0 = 64;
+    constexpr int NR1 = 32;
+    constexpr int NL0 = 2;
+    constexpr int NL1 = 4;
+
+    threadgroup half * sa = (threadgroup half *)(shmem);
+    threadgroup half * sb = (threadgroup half *)(shmem + NR0*32*sizeof(half));
+
+    const int r0 = tgpig.y*NR0;
+    const int r1 = tgpig.x*NR1;
+
+    const short nr0 = (args.n_rows - r0 < NR0) ? (args.n_rows - r0) : NR0;
+    const short nr1 = (args.n_in   - r1 < NR1) ? (args.n_in   - r1) : NR1;
+
+    // a thread never reads outside the matrix
+    const short lr0 = ((short)tiitg/NL0) < nr0 ? ((short)tiitg/NL0) : nr0 - 1;
+    const short lr1 = ((short)tiitg/NL1) < nr1 ? ((short)tiitg/NL1) : nr1 - 1;
+
+    device const block_q * x = (device const block_q *)(src0 + args.row_bytes*(r0 + lr0)) + (tiitg % NL0)/nl;
+    device const float *   y = (device const float *)(src1 + args.x_stride*(r1 + lr1) + sizeof(float)*8*(tiitg % NL1));
+
+    simdgroup_float8x8 mc[8];
+    mm_tile<block_q, nl, dequantize_func>(x, y, scale[r1 + lr1], args.n_cols, sa, sb, tiitg, sgitg, mc);
 
     if (nr0 == NR0 && nr1 == NR1) {
         device float * C = dst + (r0 + 32*(sgitg & 1)) + (uint64_t) (r1 + 16*(sgitg >> 1))*args.y_stride;
@@ -260,12 +277,7 @@ kernel void q4e_mm(
         }
     } else {
         // a block at the edge goes through threadgroup memory, so nothing is written outside the matrix
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        threadgroup float * temp_str = ((threadgroup float *) shmem) + 32*(sgitg&1) + (16*(sgitg >> 1))*NR0;
-        for (short i = 0; i < 8; i++) {
-            simdgroup_store(mc[i], temp_str + 8*(i%4) + 8*NR0*(i/4), NR0, 0, false);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        mm_stage(mc, shmem, sgitg);
         if (sgitg == 0) {
             for (int j = tiitg; j < nr1; j += NR1) {
                 device float *      D = dst + r0 + (uint64_t) (r1 + j)*args.y_stride;
@@ -274,6 +286,99 @@ kernel void q4e_mm(
                     D[i] = C[i];
                 }
             }
+        }
+    }
+}
+
+// the experts of a layer in one dispatch; threadgroup z works on expert table[z], x on 32 of its (token, expert) pairs
+typedef struct {
+    uint64_t w_off[3]; // gate, up, down of the expert, in bytes from the start of the weight buffer
+    int32_t  first;    // its pairs are first .. first + count - 1
+    int32_t  count;
+} q4e_expert;
+
+typedef struct {
+    int32_t  n_cols;
+    int32_t  n_rows;
+    int32_t  part;     // which w_off
+    int32_t  pad;
+    uint64_t row_bytes;
+    uint64_t x_stride; // bytes between input rows
+    uint64_t y_stride; // floats between output rows
+} q4e_mm_id_args;
+
+// pair p reads input row in_idx[p] and writes output row out_idx[p]; the input scale of row in_idx[p] is divided out
+// again on the store, so the scale buffer must hold the scales of the input rows
+template<typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread half4x4 &)>
+kernel void q4e_mm_id(
+        constant q4e_mm_id_args & args,
+        device const char *       src0,
+        device const char *       src1,
+        device       float *      dst,
+        device const float *      scale,
+        device const q4e_expert * table,
+        device const int32_t *    in_idx,
+        device const int32_t *    out_idx,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    constexpr int NR0 = 64;
+    constexpr int NR1 = 32;
+    constexpr int NL0 = 2;
+    constexpr int NL1 = 4;
+
+    const q4e_expert e  = table[tgpig.z];
+    const int        r1 = tgpig.x*NR1;
+    if (r1 >= e.count) {
+        return; // the whole threadgroup leaves together, before any barrier
+    }
+    threadgroup half * sa = (threadgroup half *)(shmem);
+    threadgroup half * sb = (threadgroup half *)(shmem + NR0*32*sizeof(half));
+
+    const int   r0  = tgpig.y*NR0;
+    const short nr0 = (args.n_rows - r0 < NR0) ? (args.n_rows - r0) : NR0;
+    const short nr1 = (e.count - r1 < NR1) ? (e.count - r1) : NR1;
+    const short lr0 = ((short)tiitg/NL0) < nr0 ? ((short)tiitg/NL0) : nr0 - 1;
+    const short lr1 = ((short)tiitg/NL1) < nr1 ? ((short)tiitg/NL1) : nr1 - 1;
+
+    const int              row = in_idx[e.first + r1 + lr1];
+    device const block_q * x   = (device const block_q *)(src0 + e.w_off[args.part] + args.row_bytes*(r0 + lr0)) + (tiitg % NL0)/nl;
+    device const float *   y   = (device const float *)(src1 + args.x_stride*row + sizeof(float)*8*(tiitg % NL1));
+
+    simdgroup_float8x8 mc[8];
+    mm_tile<block_q, nl, dequantize_func>(x, y, scale[row], args.n_cols, sa, sb, tiitg, sgitg, mc);
+
+    // output rows are scattered: always through threadgroup memory
+    mm_stage(mc, shmem, sgitg);
+    if (sgitg == 0) {
+        for (int j = tiitg; j < nr1; j += NR1) {
+            const int           p = e.first + r1 + j;
+            const float         s = scale[in_idx[p]];
+            device float *      D = dst + r0 + (uint64_t) out_idx[p]*args.y_stride;
+            threadgroup float * C = ((threadgroup float *) shmem) + j*NR0;
+            for (int i = 0; i < nr0; i++) {
+                D[i] = C[i] / s;
+            }
+        }
+    }
+}
+
+// g = silu(g) * u for the pairs of the experts in the table, one threadgroup per expert; n_cols is the row length
+kernel void q4e_swiglu(
+        constant q4e_mm_id_args & args,
+        device const q4e_expert * table,
+        device       float *      g,
+        device const float *      u,
+        uint   z   [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]]) {
+    const q4e_expert e = table[z];
+    for (int p = e.first; p < e.first + e.count; p++) {
+        device float *       gp = g + (uint64_t) p*args.n_cols;
+        device const float * up = u + (uint64_t) p*args.n_cols;
+        for (int i = tid; i < args.n_cols; i += 128) {
+            const float v = gp[i];
+            gp[i] = v / (1.0f + exp(-v)) * up[i];
         }
     }
 }
@@ -287,3 +392,13 @@ template [[host_name("q4e_mm_iq4_xs")]] kernel q4e_mm_t q4e_mm<block_iq4_xs, 16,
 template [[host_name("q4e_mm_bf16")]]   kernel q4e_mm_t q4e_mm<bfloat4x4,    1,  dequantize_bf16>;
 template [[host_name("q4e_mm_f16")]]    kernel q4e_mm_t q4e_mm<half4x4,      1,  dequantize_f16>;
 template [[host_name("q4e_mm_f32")]]    kernel q4e_mm_t q4e_mm<float4x4,     1,  dequantize_f32>;
+
+typedef decltype(q4e_mm_id<block_q8_0, 2, dequantize_q8_0>) q4e_mm_id_t;
+
+template [[host_name("q4e_mm_id_q8_0")]]   kernel q4e_mm_id_t q4e_mm_id<block_q8_0,   2,  dequantize_q8_0>;
+template [[host_name("q4e_mm_id_q4_K")]]   kernel q4e_mm_id_t q4e_mm_id<block_q4_K,   16, dequantize_q4_K>;
+template [[host_name("q4e_mm_id_q5_K")]]   kernel q4e_mm_id_t q4e_mm_id<block_q5_K,   16, dequantize_q5_K>;
+template [[host_name("q4e_mm_id_iq4_xs")]] kernel q4e_mm_id_t q4e_mm_id<block_iq4_xs, 16, dequantize_iq4_xs>;
+template [[host_name("q4e_mm_id_bf16")]]   kernel q4e_mm_id_t q4e_mm_id<bfloat4x4,    1,  dequantize_bf16>;
+template [[host_name("q4e_mm_id_f16")]]    kernel q4e_mm_id_t q4e_mm_id<half4x4,      1,  dequantize_f16>;
+template [[host_name("q4e_mm_id_f32")]]    kernel q4e_mm_id_t q4e_mm_id<float4x4,     1,  dequantize_f32>;

@@ -9,6 +9,8 @@
 // - inputs: random, large (up to 1e6, beyond the half-precision range), a single outlier, zeros, alternating signs
 // - the same product twice gives the same bits
 // - buffers registered, used, unregistered and freed many times, so that addresses are reused
+// - experts (q4e_metal_moe): real experts of two layers in a slab like the cache's, pair counts 0, 1, 31, 32, 33, 64, 100,
+//   scattered output rows, large inputs, submitted in two parts without waiting, against an exact gate, up, SwiGLU, down
 // Run it with MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 to have Metal check every GPU memory access as well.
 
 #include "q4e_gguf.h"
@@ -200,6 +202,132 @@ static void run_lifecycle(test_t * ts) {
     ts->fails += !pass;
 }
 
+// the experts of one layer through q4e_metal_moe, against the exact computation in double precision
+static void run_experts(test_t * ts, int layer) {
+    char               nm[3][96];
+    const char *       part[3] = { "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps" };
+    const q4e_tensor * t[3];
+    for (int p = 0; p < 3; p++) {
+        snprintf(nm[p], sizeof(nm[p]), "blk.%d.%s.weight", layer, part[p]);
+        t[p] = q4e_gguf_find_tensor(ts->gg, nm[p]);
+        if (!t[p] || !q4e_metal_supports(t[p]->type)) {
+            printf("skip  experts of layer %d\n", layer);
+            return;
+        }
+    }
+    const int ne = (int) t[0]->dims[0], nf = (int) t[0]->dims[1], n_e = 40, T = 100;
+    size_t    eb[3], off[3], slot = 0;
+    for (int p = 0; p < 3; p++) {
+        eb[p]  = (size_t) (t[p]->size / t[p]->dims[2]);
+        off[p] = slot;
+        slot  += eb[p];
+    }
+    slot = (slot + 16383) & ~(size_t) 16383;
+    // a slab like the cache's: expert e in slot e, its parts one after another
+    uint8_t * slab = NULL;
+    if (posix_memalign((void **) &slab, 16384, slot * (size_t) n_e) != 0) {
+        return;
+    }
+    for (int e = 0; e < n_e; e++) {
+        for (int p = 0; p < 3; p++) {
+            memcpy(slab + (size_t) e * slot + off[p], ts->map + t[p]->offset + (size_t) (e * 5 % 256) * eb[p], eb[p]);
+        }
+    }
+    // pairs grouped by expert, with uneven counts; output rows in a scattered order
+    static const int counts[] = { 0, 1, 31, 32, 33, 64, 100, 7 };
+    q4e_metal_expert tab[64];
+    int              n_pairs = 0, max_count = 0;
+    for (int e = 0; e < n_e; e++) {
+        const int c = counts[e % 8];
+        tab[e]      = (q4e_metal_expert) { { (uint64_t) e * slot + off[0], (uint64_t) e * slot + off[1], (uint64_t) e * slot + off[2] }, n_pairs, c };
+        n_pairs    += c;
+        max_count   = c > max_count ? c : max_count;
+    }
+    size_t    bx, bg, bu, bo, bi, bt;
+    float *   x   = alloc_pages((size_t) T * ne, &bx);
+    float *   g   = alloc_pages((size_t) n_pairs * nf, &bg);
+    float *   u   = alloc_pages((size_t) n_pairs * nf, &bu);
+    float *   out = alloc_pages((size_t) n_pairs * ne, &bo);
+    int32_t * idx = (int32_t *) alloc_pages((size_t) 3 * n_pairs, &bi);
+    q4e_metal_expert * table = (q4e_metal_expert *) alloc_pages((sizeof(tab) + sizeof(float) - 1) / (sizeof(float)), &bt);
+    memcpy(table, tab, sizeof(tab));
+    for (int p = 0; p < n_pairs; p++) {
+        rng           = rng * 1103515245u + 12345u;
+        idx[p]        = (int32_t) ((rng >> 8) % (unsigned) T);
+        idx[n_pairs + p]     = p;
+        idx[2 * n_pairs + p] = (int32_t) (((size_t) p * 7919) % (size_t) n_pairs); // a permutation: 7919 is prime
+    }
+    fill(x, T, ne, (size_t) ne, RANDOM);
+    for (int i = 0; i < ne; i++) {
+        x[(size_t) 3 * ne + i] *= 1e6f; // large inputs for one token in seven
+        x[(size_t) 10 * ne + i] *= 1e6f;
+        x[(size_t) 17 * ne + i] *= 1e6f;
+    }
+    const uint32_t type[3] = { t[0]->type, t[1]->type, t[2]->type };
+    bool ok = q4e_metal_register(ts->g, slab, slot * (size_t) n_e) && q4e_metal_register(ts->g, x, bx) && q4e_metal_register(ts->g, g, bg) &&
+              q4e_metal_register(ts->g, u, bu) && q4e_metal_register(ts->g, out, bo) && q4e_metal_register(ts->g, idx, bi) &&
+              q4e_metal_register(ts->g, table, bt);
+    // two submissions without waiting, as the engine does for cached and just-read experts
+    ok = ok && q4e_metal_moe(ts->g, type, slab, ne, nf, table, n_e / 2, max_count, idx, n_pairs, x, T, g, u, out, false) &&
+         q4e_metal_moe(ts->g, type, slab, ne, nf, table + n_e / 2, n_e - n_e / 2, max_count, idx, n_pairs, x, T, g, u, out, false) &&
+         q4e_metal_wait(ts->g);
+
+    double  worst = 0;
+    bool    finite = true;
+    float * wrow = malloc(sizeof(float) * (size_t) (ne > nf ? ne : nf));
+    double * gd = malloc(sizeof(double) * (size_t) nf);
+    for (int e = 0; ok && e < n_e; e++) {
+        const uint8_t * w[3];
+        for (int p = 0; p < 3; p++) {
+            w[p] = slab + (size_t) e * slot + off[p];
+        }
+        const size_t rb0 = (size_t) q4e_type_bytes(type[0], (uint64_t) ne), rb2 = (size_t) q4e_type_bytes(type[2], (uint64_t) nf);
+        for (int j = 0; j < tab[e].count; j++) {
+            const int     p  = tab[e].first + j;
+            const float * xi = x + (size_t) idx[p] * ne;
+            for (int r = 0; r < nf; r++) {
+                double a = 0, b = 0;
+                q4e_dequant(type[0], w[0] + rb0 * (size_t) r, wrow, (uint64_t) ne);
+                for (int i = 0; i < ne; i++) {
+                    a += (double) wrow[i] * xi[i];
+                }
+                q4e_dequant(type[1], w[1] + rb0 * (size_t) r, wrow, (uint64_t) ne);
+                for (int i = 0; i < ne; i++) {
+                    b += (double) wrow[i] * xi[i];
+                }
+                gd[r] = a / (1.0 + exp(-a)) * b;
+            }
+            double se = 0, sr = 0;
+            for (int r = 0; r < ne; r++) {
+                double ref = 0;
+                q4e_dequant(type[2], w[2] + rb2 * (size_t) r, wrow, (uint64_t) nf);
+                for (int i = 0; i < nf; i++) {
+                    ref += (double) wrow[i] * gd[i];
+                }
+                const double got = out[(size_t) idx[2 * n_pairs + p] * ne + r];
+                finite           = finite && isfinite(got);
+                se += (got - ref) * (got - ref);
+                sr += ref * ref;
+            }
+            const double err = sqrt(se / (sr > 0 ? sr : 1));
+            worst            = err > worst ? err : worst;
+        }
+    }
+    // two products in a row (gate/up, then down): the error adds up, so the bound is twice the one for a single product
+    const bool pass = ok && finite && worst < 2e-3;
+    printf("%s  experts of layer %d (%s, %s, %s): %d experts, %d pairs, counts 0-100, error %.2e%s\n", pass ? "ok  " : "FAIL", layer,
+           q4e_type_name(type[0]), q4e_type_name(type[1]), q4e_type_name(type[2]), n_e, n_pairs, worst, !ok ? " (refused)" : !finite ? " (not finite)" : "");
+    ts->fails += !pass;
+    void *  bufs[7]  = { slab, x, g, u, out, idx, table };
+    size_t  sizes[7] = { slot * (size_t) n_e, bx, bg, bu, bo, bi, bt };
+    for (int i = 0; i < 7; i++) {
+        q4e_metal_unregister(ts->g, bufs[i], sizes[i]);
+        free(bufs[i]);
+    }
+    free(wrow);
+    free(gd);
+}
+
 int main(int argc, char ** argv) {
     if (argc < 2) {
         fprintf(stderr, "usage: test-metal MODEL.gguf [--bench]\n");
@@ -247,6 +375,8 @@ int main(int argc, char ** argv) {
         run_case(&ts, &cases[ci], bench && cases[ci].pattern == RANDOM && cases[ci].T == 77);
     }
     run_lifecycle(&ts);
+    run_experts(&ts, 0);  // IQ4_XS gate and up, Q5_K down
+    run_experts(&ts, 10); // Q4_K gate and up, Q5_K down
     if (bench) {
         // a whole prompt chunk on the biggest dense matrix
         const q4e_tensor * t = find(ts.gg, "blk.0.attn_qkv_gate.weight");

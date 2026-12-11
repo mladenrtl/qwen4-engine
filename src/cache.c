@@ -503,6 +503,10 @@ q4e_cache_stats q4e_cache_get_stats(const q4e_cache * c) {
     return c->stats;
 }
 
+const uint8_t * q4e_cache_slab(const q4e_cache * c) {
+    return c->slab;
+}
+
 size_t q4e_cache_bytes(const q4e_cache * c) {
     return c->slab_bytes;
 }
