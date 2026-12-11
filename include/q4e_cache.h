@@ -19,7 +19,8 @@ typedef struct {
 typedef struct {
     uint64_t hits;
     uint64_t misses;
-    uint64_t evictions;
+    uint64_t evictions;   // experts dropped by the clock
+    uint64_t ring_reuse;  // stream-ring slots overwritten (long prompt chunks, see q4e_cache_start)
     uint64_t read_bytes;
     uint64_t read_ns; // wall time spent waiting for the reads (not reads that ran during other work)
 } q4e_cache_stats;
@@ -49,4 +50,7 @@ const q4e_cache_layer * q4e_cache_layer_info(const q4e_cache * c, int layer);
 q4e_cache_stats         q4e_cache_get_stats(const q4e_cache * c);
 size_t                  q4e_cache_bytes(const q4e_cache * c);  // size of the wired block
 const uint8_t *         q4e_cache_slab(const q4e_cache * c);   // its start: every slot lies in it
+
+// for tests: the next request's reads fail as if the disk returned an error
+void q4e_cache_fail_next(q4e_cache * c);
 int32_t                 q4e_cache_n_slots(const q4e_cache * c); // over all pools

@@ -1,6 +1,7 @@
 // checks q4e_ctx_write / q4e_ctx_read: a sequence resumed from a saved state gives exactly the logits of the
 // sequence that never stopped
 // usage: test-snapshot MODEL.gguf TEXT_FILE [n_tokens=1200] [split=803] [--no-gpu]
+#include "q4e_cache.h"
 #include "q4e_ctx.h"
 #include "q4e_tokenizer.h"
 
@@ -26,14 +27,14 @@ static void check(bool ok, const char * what) {
 }
 
 int main(int argc, char ** argv) {
-    if (argc < 3) {
-        fprintf(stderr, "usage: %s MODEL.gguf TEXT_FILE [n_tokens=1200] [split=803]\n", argv[0]);
-        return 1;
-    }
     bool gpu = true;
-    if (strcmp(argv[argc - 1], "--no-gpu") == 0) {
+    if (argc > 1 && strcmp(argv[argc - 1], "--no-gpu") == 0) {
         gpu = false;
         argc--;
+    }
+    if (argc < 3) {
+        fprintf(stderr, "usage: %s MODEL.gguf TEXT_FILE [n_tokens=1200] [split=803] [--no-gpu]\n", argv[0]);
+        return 1;
     }
     const int n_want = argc > 3 ? atoi(argv[3]) : 1200;
     const int split  = argc > 4 ? atoi(argv[4]) : 803; // not a multiple of the chunk or the key block size
@@ -178,6 +179,16 @@ int main(int argc, char ** argv) {
         same = c && q4e_eval_batch(c, ids, n) && memcmp(a, q4e_logits(c), sizeof(float) * (size_t) nv) == 0;
     }
     check(same, "3 new contexts, one after another, give the same logits bit for bit");
+
+    // a disk error in the middle of a chunk fails the evaluation; work the GPU had started must not change what comes after
+    if (c) {
+        q4e_ctx_reset(c);
+        q4e_cache_fail_next(m->cache);
+        check(!q4e_eval_batch(c, ids, n), "a read error fails the evaluation");
+        q4e_ctx_reset(c);
+        check(q4e_eval_batch(c, ids, n) && memcmp(a, q4e_logits(c), sizeof(float) * (size_t) nv) == 0,
+              "after it, the same prompt gives the same logits bit for bit");
+    }
 
     fclose(sf);
     unlink(path);

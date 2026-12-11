@@ -32,7 +32,7 @@
 #define MAX_BODY    (64 << 20)
 #define MAX_CALLS   32
 #define MAX_STOPS   8
-#define PROMPT_SLICE 256 // fewest prompt tokens per progress line; with the GPU a slice is one 512-token chunk
+#define PROMPT_SLICE 256 // fewest prompt tokens per progress line; with the GPU a slice is one 512-token chunk (q4e_ctx_chunk)
 #define SNAP_MAGIC   0x50453451u // "Q4EP"
 #define SNAP_GAP     512  // fewest tokens between two snapshots of one prompt
 #define SNAP_EVERY   2048 // a snapshot at least this often inside one long message
@@ -1184,7 +1184,7 @@ int main(int argc, char ** argv) {
         return 1;
     }
     fprintf(stderr, "q4e-server: http://%s:%d/v1/chat/completions, context %d tokens, expert cache %.2f GiB, prompts on the %s%s\n", host, port,
-            cp.n_ctx, q4e_cache_bytes(s.m->cache) / 1073741824.0, s.m->gpu && !cp.exact ? "GPU" : "CPU", s.api_key ? ", API key required" : "");
+            cp.n_ctx, q4e_cache_bytes(s.m->cache) / 1073741824.0, q4e_ctx_gpu(s.c) ? "GPU" : "CPU", s.api_key ? ", API key required" : "");
     if (s.snap_max) {
         fprintf(stderr, "q4e-server: snapshots in %s, %d saved (%.2f of %.1f GiB)\n", s.snap_dir, s.n_snaps, snap_bytes(&s) / 1073741824.0,
                 s.snap_max / 1073741824.0);

@@ -73,6 +73,7 @@ struct q4e_cache {
     int             n_active;
     bool            stop;
     int             pend_layer; // layer of the request whose reads are running, -1 if none
+    bool            fail_next;  // tests: the next request's reads fail
 };
 
 static uint64_t now_ns(void) {
@@ -169,11 +170,11 @@ static bool wait_jobs(q4e_cache * c) {
 }
 
 // frees a slot for reuse: the expert in it, if any, is no longer cached
-static void unmap(q4e_cache * c, slot_t * slot) {
+static void unmap(q4e_cache * c, slot_t * slot, bool ring) {
     if (slot->layer >= 0) {
         c->map[slot->layer][slot->expert] = -1;
         c->n_res[slot->layer]--;
-        c->stats.evictions++;
+        *(ring ? &c->stats.ring_reuse : &c->stats.evictions) += 1;
         slot->layer = -1;
     }
 }
@@ -187,7 +188,7 @@ static int32_t alloc_slot(q4e_cache * c, pool_t * p) {
         if (slot->layer >= 0 && slot->epoch == c->epoch) {
             continue;
         }
-        unmap(c, slot);
+        unmap(c, slot, false);
         return s;
     }
     for (int64_t step = 0; step < (int64_t) p->n_slots * (MAX_FREQ + 2); step++) {
@@ -198,7 +199,7 @@ static int32_t alloc_slot(q4e_cache * c, pool_t * p) {
             continue;
         }
         if (slot->freq == 0) {
-            unmap(c, slot);
+            unmap(c, slot, false);
             return s;
         }
         slot->freq--;
@@ -215,7 +216,7 @@ static int32_t ring_slot(q4e_cache * c, pool_t * p) {
         if (slot->layer >= 0 && slot->epoch == c->epoch) {
             continue;
         }
-        unmap(c, slot);
+        unmap(c, slot, true);
         return s;
     }
     return -1;
@@ -484,7 +485,10 @@ bool q4e_cache_finish(q4e_cache * c) {
     }
     const int layer = c->pend_layer;
     c->pend_layer   = -1;
-    if (!wait_jobs(c)) {
+    // a test can make the next request with reads fail, as after a disk error
+    const bool fail = c->fail_next && c->n_jobs > 0;
+    if (!wait_jobs(c) || fail) {
+        c->fail_next = c->fail_next && !fail;
         drop_jobs(c, layer);
         return false;
     }
@@ -501,6 +505,10 @@ const q4e_cache_layer * q4e_cache_layer_info(const q4e_cache * c, int layer) {
 
 q4e_cache_stats q4e_cache_get_stats(const q4e_cache * c) {
     return c->stats;
+}
+
+void q4e_cache_fail_next(q4e_cache * c) {
+    c->fail_next = true;
 }
 
 const uint8_t * q4e_cache_slab(const q4e_cache * c) {

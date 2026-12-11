@@ -224,8 +224,9 @@ void q4e_model_close(q4e_model * m) {
     if (!m) {
         return;
     }
-    q4e_cache_free(m->cache);
+    // the GPU first: it holds the expert slab, which q4e_cache_free unmaps
     q4e_metal_free(m->gpu);
+    q4e_cache_free(m->cache);
     if (m->map) {
         munmap((void *) m->map, m->map_size);
     }

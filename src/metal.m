@@ -178,6 +178,7 @@ void q4e_metal_free(q4e_metal * g) {
     if (!g) {
         return;
     }
+    q4e_metal_wait(g); // pending work may still use the buffers released below
     for (int i = 0; i < g->n_regions; i++) {
         CFBridgingRelease(g->bufs[i]);
     }
@@ -186,7 +187,6 @@ void q4e_metal_free(q4e_metal * g) {
             CFBridgingRelease(g->mm[i]);
         }
     }
-    q4e_metal_wait(g);
     void * other[4] = { g->row_scale, g->row_unscale, g->scale, g->swiglu };
     for (int i = 0; i < 4; i++) {
         if (other[i]) {

@@ -21,7 +21,10 @@
 #define MAX_BATCH 32 // tokens per chunk of a prompt on the CPU
 #endif
 #define MAX_CHUNK 512 // tokens per chunk with the GPU: nearly every expert of a layer is used once per chunk
-#define GPU_MIN   64  // matrix products with fewer inputs stay on the CPU
+_Static_assert(MAX_BATCH <= MAX_CHUNK, "the per-chunk arrays are sized MAX_CHUNK, so MAX_BATCH must not be larger");
+#ifndef GPU_MIN
+#define GPU_MIN 16 // matrix products with fewer inputs stay on the CPU (from 16 tokens the GPU is faster: TASKS.md 4.2)
+#endif
 #define BIG         16384
 #define SMALL       256
 
@@ -932,6 +935,10 @@ static bool layer_ffn(q4e_ctx * c, layer_t * l, int T, int il) {
     c->prof.shared += t_wait - t_sh;
 
     if (!q4e_cache_finish(c->m->cache)) {
+        // the cached experts may still be running on the GPU: they write c->exy and the pair buffers
+        if (on_gpu) {
+            q4e_metal_wait(c->gpu);
+        }
         return false;
     }
     const uint64_t t_rest = tnow();
@@ -1704,6 +1711,10 @@ int q4e_n_past(const q4e_ctx * c) {
 
 int q4e_ctx_chunk(const q4e_ctx * c) {
     return c->chunk;
+}
+
+bool q4e_ctx_gpu(const q4e_ctx * c) {
+    return c->gpu != NULL;
 }
 
 uint64_t q4e_ctx_bytes(const q4e_ctx * c) {
