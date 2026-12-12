@@ -50,6 +50,12 @@ bool q4e_metal_gdn(q4e_metal * g, float * state, int n_heads, int k_heads, int d
     (void) y, (void) y_stride;
     return false;
 }
+bool q4e_metal_attn(q4e_metal * g, int n_head, int n_head_kv, int d_head, int T, int pos0, const float * q, size_t q_stride, size_t q_head,
+                    const void * kc, const void * vc, const int32_t * sel, int sel_w, const int32_t * cnt, float * o, size_t o_stride) {
+    (void) g, (void) n_head, (void) n_head_kv, (void) d_head, (void) T, (void) pos0, (void) q, (void) q_stride, (void) q_head;
+    (void) kc, (void) vc, (void) sel, (void) sel_w, (void) cnt, (void) o, (void) o_stride;
+    return false;
+}
 
 #else
 
@@ -95,6 +101,7 @@ struct q4e_metal {
     void *   mm_id[N_MM]; // id<MTLComputePipelineState> per type, experts
     void *   swiglu;
     void *   gdn;
+    void *   attn;
     void *   last;        // id<MTLCommandBuffer> committed by q4e_metal_moe without waiting, or NULL
     void *   scale;     // id<MTLBuffer> [MAX_IN] scales of the input rows of the product in work
     void *   bufs[MAX_REGIONS];
@@ -106,6 +113,8 @@ struct q4e_metal {
 
 static const uint32_t     mm_types[N_MM] = { Q4E_T_Q8_0, Q4E_T_Q4_K, Q4E_T_Q5_K, Q4E_T_IQ4_XS, Q4E_T_BF16, Q4E_T_F16, Q4E_T_F32, Q4E_T_Q6_K };
 static const char * const mm_names[N_MM] = { "q4e_mm_q8_0", "q4e_mm_q4_K", "q4e_mm_q5_K", "q4e_mm_iq4_xs", "q4e_mm_bf16", "q4e_mm_f16", "q4e_mm_f32", "q4e_mm_q6_K" };
+
+#define N_AUX 5 // pipelines other than the products, created in q4e_metal_create
 
 static int mm_index(uint32_t type) {
     for (int i = 0; i < N_MM; i++) {
@@ -153,15 +162,15 @@ q4e_metal * q4e_metal_create(char * err, size_t err_size) {
             }
             g->mm[i] = (__bridge_retained void *) ps;
         }
-        const char * aux[4 + N_MM] = { "q4e_row_scale", "q4e_row_unscale", "q4e_swiglu", "q4e_gdn_128" };
-        void **      dst[4 + N_MM] = { &g->row_scale, &g->row_unscale, &g->swiglu, &g->gdn };
+        const char * aux[N_AUX + N_MM] = { "q4e_row_scale", "q4e_row_unscale", "q4e_swiglu", "q4e_gdn_128", "q4e_attn_256" };
+        void **      dst[N_AUX + N_MM] = { &g->row_scale, &g->row_unscale, &g->swiglu, &g->gdn, &g->attn };
         char         names[N_MM][32];
         for (int i = 0; i < N_MM; i++) {
             snprintf(names[i], sizeof(names[i]), "q4e_mm_id_%s", mm_names[i] + strlen("q4e_mm_"));
-            aux[4 + i] = names[i];
-            dst[4 + i] = &g->mm_id[i];
+            aux[N_AUX + i] = names[i];
+            dst[N_AUX + i] = &g->mm_id[i];
         }
-        for (int i = 0; i < 4 + N_MM; i++) {
+        for (int i = 0; i < N_AUX + N_MM; i++) {
             id<MTLFunction>             fn = [lib newFunctionWithName:[NSString stringWithUTF8String:aux[i]]];
             id<MTLComputePipelineState> ps = fn ? [dev newComputePipelineStateWithFunction:fn error:&e] : nil;
             if (!ps) {
@@ -195,8 +204,8 @@ void q4e_metal_free(q4e_metal * g) {
             CFBridgingRelease(g->mm[i]);
         }
     }
-    void * other[5] = { g->row_scale, g->row_unscale, g->scale, g->swiglu, g->gdn };
-    for (int i = 0; i < 5; i++) {
+    void * other[6] = { g->row_scale, g->row_unscale, g->scale, g->swiglu, g->gdn, g->attn };
+    for (int i = 0; i < 6; i++) {
         if (other[i]) {
             CFBridgingRelease(other[i]);
         }
@@ -474,6 +483,45 @@ bool q4e_metal_gdn(q4e_metal * g, float * state, int n_heads, int k_heads, int d
                         bind(g, enc, y, sizeof(float) * (y_stride * (size_t) (T - 1) + (size_t) n_heads * (size_t) ds), 4);
         const NSUInteger groups = (NSUInteger) n_heads * (NSUInteger) ds / 8; // 8 state rows per simdgroup, 4 simdgroups per threadgroup
         [enc dispatchThreadgroups:MTLSizeMake((groups + 3) / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc endEncoding];
+        if (!ok) {
+            return false;
+        }
+        [cb commit];
+        [cb waitUntilCompleted];
+        return cb.status == MTLCommandBufferStatusCompleted;
+    }
+}
+
+typedef struct {
+    int32_t  T;
+    int32_t  pos0;
+    int32_t  sel_w;
+    int32_t  kvw;
+    uint64_t q_stride;
+    uint64_t q_head;
+    uint64_t o_stride;
+} attn_args; // q4e_attn_args in the shader
+
+bool q4e_metal_attn(q4e_metal * g, int n_head, int n_head_kv, int d_head, int T, int pos0, const float * q, size_t q_stride, size_t q_head,
+                    const void * kc, const void * vc, const int32_t * sel, int sel_w, const int32_t * cnt, float * o, size_t o_stride) {
+    // one compiled shape: heads of 256, 8 query heads per key head (this model); others run on the CPU
+    if (!g || d_head != 256 || n_head_kv <= 0 || n_head != 8 * n_head_kv || T <= 0 || pos0 < 0 || sel_w <= 0 || !q4e_metal_wait(g)) {
+        return false;
+    }
+    const size_t kv_bytes = sizeof(uint16_t) * (size_t) (pos0 + T) * (size_t) n_head_kv * (size_t) d_head;
+    @autoreleasepool {
+        id<MTLCommandQueue>          q_  = (__bridge id<MTLCommandQueue>) g->queue;
+        id<MTLCommandBuffer>         cb  = [q_ commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        const attn_args              a   = { T, pos0, sel_w, n_head_kv * d_head, q_stride, q_head, o_stride };
+        [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>) g->attn];
+        [enc setBytes:&a length:sizeof(a) atIndex:0];
+        const bool ok = bind(g, enc, q, sizeof(float) * (q_stride * (size_t) (T - 1) + q_head * (size_t) (n_head - 1) + (size_t) d_head), 1) &&
+                        bind(g, enc, kc, kv_bytes, 2) && bind(g, enc, vc, kv_bytes, 3) &&
+                        bind(g, enc, sel, sizeof(int32_t) * (size_t) T * (size_t) sel_w, 4) && bind(g, enc, cnt, sizeof(int32_t) * (size_t) T, 5) &&
+                        bind(g, enc, o, sizeof(float) * (o_stride * (size_t) (T - 1) + (size_t) n_head * (size_t) d_head), 6);
+        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger) T, (NSUInteger) n_head_kv, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         [enc endEncoding];
         if (!ok) {
             return false;

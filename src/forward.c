@@ -25,6 +25,7 @@ _Static_assert(MAX_BATCH <= MAX_CHUNK, "the per-chunk arrays are sized MAX_CHUNK
 #ifndef GPU_MIN
 #define GPU_MIN 16 // matrix products with fewer inputs stay on the CPU (from 16 tokens the GPU is faster: TASKS.md 4.2)
 #endif
+#define MAX_GBUF    24 // buffers of a context shared with the GPU
 #define BIG         16384
 #define SMALL       256
 
@@ -109,8 +110,8 @@ struct q4e_ctx {
     float *   big2;       // [BIG]
     float *   small;      // [SMALL]
     float *   exy;        // [n_used][n_embd] outputs of the experts of the token
-    int32_t * sel;        // [n_ctx] the tokens the attention reads, when not all
-    int       n_sel[MAX_CHUNK];
+    int32_t * sel;        // [chunk][sel_w] the tokens the attention reads, when not all; shared with the GPU
+    int32_t * n_sel;      // [chunk], in the same buffer after sel
     int       sel_w;      // row length of c->sel: the most tokens a selection holds
     q4e_xq    xq[MAX_CHUNK];
 
@@ -125,6 +126,7 @@ struct q4e_ctx {
     q4e_metal * gpu;   // NULL: all on the CPU
     int         chunk; // tokens per chunk of a prompt
     float *     gdn_block; // the recurrent states of all DeltaNet layers, shared with the GPU
+    float16_t * kv_block;  // the attention caches of all attention layers, shared with the GPU
 
     // experts on the GPU (with a GPU only): per (token, expert) pair its gate and up rows, three index arrays (token, pair,
     // output row), and the table of the experts of the layer in work
@@ -132,8 +134,8 @@ struct q4e_ctx {
     float *            moe_u;
     int32_t *          moe_idx; // [3][chunk * n_used]
     q4e_metal_expert * moe_tab; // [256]
-    void *      gbuf[16];   // buffers shared with the GPU, unregistered before they are freed
-    size_t      gbytes[16];
+    void *      gbuf[MAX_GBUF]; // buffers shared with the GPU, unregistered before they are freed
+    size_t      gbytes[MAX_GBUF];
     int         n_gbuf;
 
     float *          scores;     // [n_threads][n_ctx]
@@ -758,7 +760,11 @@ static void layer_attn(q4e_ctx * c, layer_t * l, int T, int il) {
 
     attn_ctx a = { c, l };
     t0         = tnow();
-    q4e_pool_run(c->pool, T * c->n_head, 1, attn_task, &a);
+    if (!(c->gpu && T >= GPU_MIN &&
+          q4e_metal_attn(c->gpu, c->n_head, c->n_head_kv, dh, T, c->pos0, c->big, BIG, (size_t) (2 * dh), l->kv_k, l->kv_v, c->sel, c->sel_w,
+                         c->n_sel, c->big2, BIG))) {
+        q4e_pool_run(c->pool, T * c->n_head, 1, attn_task, &a);
+    }
     c->prof.attn_core += tnow() - t0;
     tap(c, "attn_pregate", il, c->big2, c->n_head * dh);
 
@@ -1233,7 +1239,7 @@ static float * alloc_f(q4e_ctx * c, size_t n) {
 static float * alloc_g(q4e_ctx * c, size_t n) {
     const size_t bytes = (sizeof(float) * n + 16383) & ~(size_t) 16383;
     float *      p     = NULL;
-    if (c->n_gbuf == 16 || posix_memalign((void **) &p, 16384, bytes) != 0) {
+    if (c->n_gbuf == MAX_GBUF || posix_memalign((void **) &p, 16384, bytes) != 0) {
         return NULL;
     }
     memset(p, 0, bytes);
@@ -1334,7 +1340,7 @@ q4e_ctx * q4e_ctx_create(q4e_model * m, const q4e_ctx_params * params, char * er
     }
 
     const size_t kv_row = (size_t) c->n_head_kv * (size_t) c->d_head;
-    int          n_recr = 0;
+    int          n_recr = 0, n_attn = 0;
     for (int il = 0; il < c->n_layer; il++) {
         layer_t * l = &c->layers[il];
         uint64_t  v = 0;
@@ -1385,11 +1391,11 @@ q4e_ctx * q4e_ctx_create(q4e_model * m, const q4e_ctx_params * params, char * er
             ok = ok && q4e_kv_arr_u64(q4e_gguf_find_kv(g, "qwen4exp.attention.compress_ratios"), (uint64_t) il, &ratio) && ratio > 0 &&
                  (c->kpool == 0 || c->kpool == (int) ratio);
             c->kpool    = (int) ratio;
-            l->kv_k     = alloc_h(c, (size_t) params->n_ctx * kv_row);
-            l->kv_v     = alloc_h(c, (size_t) params->n_ctx * kv_row);
+            // the keys and values are one block for all attention layers, shared with the GPU (see below)
+            n_attn++;
             l->idx_raw  = alloc_h(c, (size_t) params->n_ctx * (size_t) c->idx_dim);
             l->idx_pool = alloc_h(c, (size_t) (params->n_ctx / (ok ? c->kpool : 1) + 1) * (size_t) c->idx_dim);
-            ok = ok && l->kv_k && l->kv_v && l->idx_raw && l->idx_pool && l->attn_q.rows == c->n_head * 2 * c->d_head &&
+            ok = ok && l->idx_raw && l->idx_pool && l->attn_q.rows == c->n_head * 2 * c->d_head &&
                  l->idx_k.rows == c->idx_dim && l->idx_q.rows == c->idx_heads * c->idx_dim;
         }
         if (ok && l->ple) {
@@ -1435,6 +1441,20 @@ q4e_ctx * q4e_ctx_create(q4e_model * m, const q4e_ctx_params * params, char * er
                 c->layers[il].gdn_state = c->gdn_block + per * (size_t) k++;
             }
         }
+        // keys then values of each attention layer, n_ctx rows each; alloc_g counts floats, two halves each
+        const size_t kv = (size_t) params->n_ctx * kv_row;
+        c->kv_block     = (float16_t *) alloc_g(c, kv * (size_t) (n_attn > 0 ? n_attn : 1));
+        if (!c->kv_block) {
+            snprintf(err, err_size, "out of memory");
+            goto fail;
+        }
+        for (int il = 0, k = 0; il < c->n_layer; il++) {
+            if (!c->layers[il].recr) {
+                c->layers[il].kv_k = c->kv_block + 2 * kv * (size_t) k;
+                c->layers[il].kv_v = c->kv_block + 2 * kv * (size_t) k + kv;
+                k++;
+            }
+        }
     }
     c->chunk = c->gpu ? m->gpu_chunk : MAX_BATCH;
     c->sel_w = c->idx_top_k + c->kpool;
@@ -1452,7 +1472,8 @@ q4e_ctx * q4e_ctx_create(q4e_model * m, const q4e_ctx_params * params, char * er
     c->scores     = alloc_f(c, (size_t) c->n_threads * n_ctx);
     c->pool_score = alloc_f(c, 2 * (n_ctx / (size_t) (c->kpool ? c->kpool : 1) + 1));
     c->logits     = alloc_f(c, (size_t) c->n_vocab);
-    c->sel        = malloc(sizeof(int32_t) * B * (size_t) c->sel_w);
+    c->sel        = (int32_t *) alloc_g(c, B * (size_t) c->sel_w + B);
+    c->n_sel      = c->sel ? c->sel + B * (size_t) c->sel_w : NULL;
     c->r_ids      = malloc(sizeof(int32_t) * B * MAX_USED);
     c->r_w        = alloc_f(c, B * MAX_USED);
     c->pair_t     = malloc(sizeof(int16_t) * B * MAX_USED);
@@ -1467,7 +1488,7 @@ q4e_ctx * q4e_ctx_create(q4e_model * m, const q4e_ctx_params * params, char * er
         c->moe_tab = (q4e_metal_expert *) alloc_g(c, 256 * sizeof(q4e_metal_expert) / sizeof(float));
     }
     c->ex         = calloc((size_t) c->n_threads, sizeof(expert_scratch));
-    c->bytes     += sizeof(int32_t) * B * (size_t) c->sel_w + (sizeof(int32_t) + 2 * sizeof(int16_t)) * B * MAX_USED + sizeof(uint64_t) * B * MAX_PLE;
+    c->bytes     += (sizeof(int32_t) + 2 * sizeof(int16_t)) * B * MAX_USED + sizeof(uint64_t) * B * MAX_PLE;
     ok = c->res && c->xn && c->gate && c->mixed && c->blk && c->big && c->big2 && c->small && c->exy && c->scores && c->pool_score && c->logits &&
          c->sel && c->r_ids && c->r_w && c->pair_t && c->pair_k && c->ple_rows && c->inject && c->ex && c->kpool > 0 && c->n_expert <= 256 &&
          c->v_heads <= 128 && (!c->gpu || (c->moe_g && c->moe_u && c->moe_idx && c->moe_tab));
@@ -1517,8 +1538,6 @@ void q4e_ctx_free(q4e_ctx * c) {
         free(l->conv_hist);
         free(l->ple_hist);
         free(l->ple_conv1d);
-        free(l->kv_k);
-        free(l->kv_v);
         free(l->idx_raw);
         free(l->idx_pool);
     }
@@ -1554,6 +1573,7 @@ void q4e_ctx_free(q4e_ctx * c) {
     free(c->ple_rows);
     free(c->inject);
     free(c->gdn_block);
+    free(c->kv_block);
     free(c->moe_g);
     free(c->moe_u);
     free(c->moe_idx);

@@ -498,6 +498,161 @@ kernel void q4e_gdn(
 typedef decltype(q4e_gdn<4>) q4e_gdn_t;
 template [[host_name("q4e_gdn_128")]] kernel q4e_gdn_t q4e_gdn<4>;
 
+// attention over the cache for a chunk, one threadgroup per (token, key head): the 8 query heads that share a key head
+// are the 8 rows of the matrix tiles; keys come in tiles of 16, gathered by position (all positions up to the token, or
+// the token's selection), with the softmax kept online (running maximum and sum per head, in float)
+//   S = Q K^T (8 x 16: each of 4 simdgroups 8 keys over half of the 256 dimensions, the two halves added in the softmax step),
+//   P = exp(S - max), O = alpha O + P V (each simdgroup 64 of the 256 values)
+// queries are scaled by 1 / sqrt(256) and rounded to half; keys and values are half in the cache; P is rounded to half
+// the tile is 16 keys, not 32, to keep threadgroup memory near 14 KB: Metal shader validation doubles it, and 32 KB is the limit
+typedef struct {
+    int32_t  T;
+    int32_t  pos0;     // position of the first token of the chunk
+    int32_t  sel_w;    // row length of sel
+    int32_t  kvw;      // halves per cache row: all key heads
+    uint64_t q_stride; // floats between tokens in q
+    uint64_t q_head;   // floats between heads in q
+    uint64_t o_stride; // floats between tokens in o; heads are 256 apart
+} q4e_attn_args;
+
+constant constexpr int AT_D  = 256;     // values per head
+constant constexpr int AT_KT = 16;      // keys per tile
+constant constexpr int AT_KS = AT_D + 8; // row stride of the key / value tile, padded against bank conflicts
+
+kernel void q4e_attn_256(
+        constant q4e_attn_args & args,
+        device const float *   q,
+        device const half *    kc,
+        device const half *    vc,
+        device const int32_t * sel, // [T][sel_w]
+        device const int32_t * cnt, // [T]: the size of the token's selection, 0 for all positions up to the token
+        device       float *   o,
+        uint2  tg   [[threadgroup_position_in_grid]],
+        ushort tid  [[thread_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]],
+        ushort sg   [[simdgroup_index_in_threadgroup]]) {
+    threadgroup half  sq[8 * AT_D];
+    threadgroup half  skv[AT_KT * AT_KS]; // keys, then values of the tile; at the end the output in float
+    threadgroup float ss[2 * 8 * AT_KT];  // scores of the two halves of the dimensions
+    threadgroup half  sp[8 * AT_KT];
+    threadgroup float sdiag[64];          // diag(alpha) of the tile
+    threadgroup float sm[8], sl[8];
+
+    const int t = (int) tg.x, hk = (int) tg.y;
+    const int n_sel = cnt[t], n_kv = n_sel > 0 ? n_sel : args.pos0 + t + 1;
+    device const int32_t * st = sel + (uint64_t) t * (uint64_t) args.sel_w;
+
+    const float scale = 1.0f / 16.0f; // 1 / sqrt(AT_D)
+    for (int i = tid; i < 8 * AT_D; i += 128) {
+        const int r = i / AT_D, d = i % AT_D;
+        sq[i] = (half) (q[(uint64_t) t * args.q_stride + (uint64_t) (hk * 8 + r) * args.q_head + d] * scale);
+    }
+    if (tid < 64) {
+        sdiag[tid] = 0;
+    }
+    if (tid < 8) {
+        sm[tid] = -INFINITY;
+        sl[tid] = 0;
+    }
+
+    simdgroup_float8x8 acc[8];
+    FOR_UNROLL (int b = 0; b < 8; b++) {
+        acc[b] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+    device const half4 * kc4 = (device const half4 *) kc;
+    device const half4 * vc4 = (device const half4 *) vc;
+    const int            off4 = hk * AT_D / 4, row4 = args.kvw / 4;
+
+    for (int j0 = 0; j0 < n_kv; j0 += AT_KT) {
+        // keys of the tile; rows past the end are zero
+        for (int i = tid; i < AT_KT * AT_D / 4; i += 128) {
+            const int r = i / (AT_D / 4), c4 = i % (AT_D / 4), j = j0 + r;
+            half4     v = half4(0);
+            if (j < n_kv) {
+                const int p = n_sel > 0 ? st[j] : j;
+                v           = kc4[(uint64_t) p * row4 + off4 + c4];
+            }
+            *(threadgroup half4 *) (skv + r * AT_KS + c4 * 4) = v;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // scores: simdgroup sg takes keys (sg & 1) * 8 .. + 7 over dimensions (sg >> 1) * 128 .. + 127
+        {
+            const int          kb0 = (sg & 1) * 8, d0 = (sg >> 1) * (AT_D / 2);
+            simdgroup_float8x8 s   = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            FOR_UNROLL (int k = 0; k < AT_D / 16; k++) {
+                simdgroup_half8x8 qa, kb;
+                simdgroup_load(qa, sq + d0 + k * 8, AT_D);
+                simdgroup_load(kb, skv + kb0 * AT_KS + d0 + k * 8, AT_KS, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(s, qa, kb, s);
+            }
+            simdgroup_store(s, ss + (sg >> 1) * 8 * AT_KT + kb0, AT_KT);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // values of the tile, while simdgroups update the softmax of their two heads
+        for (int i = tid; i < AT_KT * AT_D / 4; i += 128) {
+            const int r = i / (AT_D / 4), c4 = i % (AT_D / 4), j = j0 + r;
+            half4     v = half4(0);
+            if (j < n_kv) {
+                const int p = n_sel > 0 ? st[j] : j;
+                v           = vc4[(uint64_t) p * row4 + off4 + c4];
+            }
+            *(threadgroup half4 *) (skv + r * AT_KS + c4 * 4) = v;
+        }
+        FOR_UNROLL (int h = 0; h < 2; h++) {
+            const int   r   = sg * 2 + h;
+            const float s   = lane < AT_KT && j0 + lane < n_kv ? ss[r * AT_KT + lane] + ss[8 * AT_KT + r * AT_KT + lane] : -INFINITY;
+            const float m0  = sm[r];
+            const float m1  = max(m0, simd_max(s)); // finite: the first key of a tile is always valid
+            const float p   = exp(s - m1);
+            const float sum = simd_sum(p);
+            if (lane < AT_KT) {
+                sp[r * AT_KT + lane] = (half) p;
+            }
+            if (lane == 0) {
+                const float alpha = exp(m0 - m1);
+                sl[r]             = sl[r] * alpha + sum;
+                sm[r]             = m1;
+                sdiag[r * 9]      = alpha;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // O = diag(alpha) O + P V for this simdgroup's 64 values
+        {
+            simdgroup_float8x8 dg;
+            simdgroup_load(dg, sdiag, 8);
+            simdgroup_half8x8 pa[AT_KT / 8];
+            FOR_UNROLL (int k = 0; k < AT_KT / 8; k++) {
+                simdgroup_load(pa[k], sp + k * 8, AT_KT);
+            }
+            FOR_UNROLL (int b = 0; b < 8; b++) {
+                simdgroup_float8x8 x;
+                simdgroup_multiply(x, dg, acc[b]);
+                FOR_UNROLL (int k = 0; k < AT_KT / 8; k++) {
+                    simdgroup_half8x8 vb;
+                    simdgroup_load(vb, skv + k * 8 * AT_KS + sg * 64 + b * 8, AT_KS);
+                    simdgroup_multiply_accumulate(x, pa[k], vb, x);
+                }
+                acc[b] = x;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // O / sum, through threadgroup memory (the tile is free now: 8 x 256 floats fit in it)
+    threadgroup float * so = (threadgroup float *) skv;
+    FOR_UNROLL (int b = 0; b < 8; b++) {
+        simdgroup_store(acc[b], so + sg * 64 + b * 8, AT_D);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int i = tid; i < 8 * AT_D; i += 128) {
+        const int r = i / AT_D, d = i % AT_D;
+        o[(uint64_t) t * args.o_stride + (uint64_t) (hk * 8 + r) * AT_D + d] = so[i] / sl[r];
+    }
+}
+
 typedef decltype(q4e_mm<block_q8_0, 2, dequantize_q8_0>) q4e_mm_t;
 
 template [[host_name("q4e_mm_q8_0")]]   kernel q4e_mm_t q4e_mm<block_q8_0,   2,  dequantize_q8_0>;

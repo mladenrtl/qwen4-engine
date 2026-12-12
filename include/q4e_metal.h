@@ -51,3 +51,11 @@ bool q4e_metal_wait(q4e_metal * g);
 // from index 128, the log of the decay; all four must lie in registered memory; ds must be 128 (else false); waits for the result
 bool q4e_metal_gdn(q4e_metal * g, float * state, int n_heads, int k_heads, int ds, int T, const float * x, size_t x_stride, const float * bg,
                    size_t bg_stride, float * y, size_t y_stride);
+
+// attention of T tokens over the cache, for heads of d_head = 256 with 8 query heads per key head (else false): token t
+// (position pos0 + t) reads the positions sel[t * sel_w + j] for j < cnt[t], or all positions 0 .. pos0 + t if cnt[t] is 0;
+// the query of head h is at q + t * q_stride + h * q_head, its output goes to o + t * o_stride + h * d_head; kc and vc are
+// the keys and values in half precision, rows of n_head_kv * d_head; queries (scaled by 1 / sqrt(d_head)) and the
+// softmax weights are rounded to half, the sums are float; all buffers must lie in registered memory; waits for the result
+bool q4e_metal_attn(q4e_metal * g, int n_head, int n_head_kv, int d_head, int T, int pos0, const float * q, size_t q_stride, size_t q_head,
+                    const void * kc, const void * vc, const int32_t * sel, int sel_w, const int32_t * cnt, float * o, size_t o_stride);

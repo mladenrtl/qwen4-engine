@@ -10,6 +10,8 @@
 // - the same product twice gives the same bits
 // - buffers registered, used, unregistered and freed many times, so that addresses are reused
 // - the DeltaNet recurrence (q4e_metal_gdn): 32 value heads, 16 key heads, state 128, 100 tokens, against the same loop in double
+// - attention (q4e_metal_attn): 16 query heads on 2 key heads of 256, chunks of 1, 16, 77 and 300 tokens at positions 0 to
+//   2,500, every other token reading a selection of blocks instead of all positions, sharp and flat softmaxes, against double
 // - experts (q4e_metal_moe): real experts of two layers in a slab like the cache's, pair counts 0, 1, 31, 32, 33, 64, 100,
 //   scattered output rows, large inputs, submitted in two parts without waiting, against an exact gate, up, SwiGLU, down
 // Run it with MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 to have Metal check every GPU memory access as well.
@@ -417,6 +419,120 @@ static void run_gdn(test_t * ts) {
     free(delta);
 }
 
+// attention on the GPU against the same formula in double, from the half-precision cache
+static void run_attn_case(test_t * ts, int T, int pos0, float q_amp, bool bench) {
+    const int    H = 16, HK = 2, D = 256, kvw = HK * D, sel_w = 2048 + 4, n = pos0 + T;
+    const size_t qs = (size_t) (H * 2 * D) + 64, qh = (size_t) (2 * D), os = (size_t) (H * D) + 32;
+    size_t       b_q, b_k, b_v, b_sel, b_o;
+    float *      q   = alloc_pages((size_t) T * qs, &b_q);
+    _Float16 *   kc  = (_Float16 *) alloc_pages((size_t) n * kvw / 2 + 1, &b_k);
+    _Float16 *   vc  = (_Float16 *) alloc_pages((size_t) n * kvw / 2 + 1, &b_v);
+    int32_t *    sel = (int32_t *) alloc_pages((size_t) T * sel_w + T, &b_sel);
+    int32_t *    cnt = sel + (size_t) T * sel_w;
+    float *      o   = alloc_pages((size_t) T * os, &b_o);
+    for (int t = 0; t < T; t++) {
+        for (int i = 0; i < H * 2 * D; i++) {
+            q[(size_t) t * qs + i] = q_amp * frand();
+        }
+    }
+    for (size_t i = 0; i < (size_t) n * kvw; i++) {
+        kc[i] = (_Float16) (4 * frand());
+        vc[i] = (_Float16) frand();
+    }
+    // odd tokens past 64 positions read a selection: blocks of 4 (every third block, at most 512 blocks), then their own
+    // unfinished block, like the sparse attention of the model
+    for (int t = 0; t < T; t++) {
+        const int pos = pos0 + t;
+        cnt[t]        = 0;
+        if (t % 2 == 1 && pos >= 64) {
+            int32_t * st = sel + (size_t) t * sel_w;
+            int       m  = 0;
+            for (int b = 0; b < (pos + 1) / 4 && m < 2048; b += 3) {
+                for (int k = 0; k < 4; k++) {
+                    st[m++] = b * 4 + k;
+                }
+            }
+            for (int k = 0; k < (pos + 1) % 4; k++) {
+                st[m++] = pos - k;
+            }
+            cnt[t] = m;
+        }
+    }
+    bool ok = q4e_metal_register(ts->g, q, b_q) && q4e_metal_register(ts->g, kc, b_k) && q4e_metal_register(ts->g, vc, b_v) &&
+              q4e_metal_register(ts->g, sel, b_sel) && q4e_metal_register(ts->g, o, b_o);
+    const double t0 = now_s();
+    ok      = ok && q4e_metal_attn(ts->g, H, HK, D, T, pos0, q, qs, qh, kc, vc, sel, sel_w, cnt, o, os);
+    const double dt = now_s() - t0;
+    double worst = 0;
+    double * sc = malloc(sizeof(double) * (size_t) n), * ref = malloc(sizeof(double) * D);
+    for (int t = 0; ok && t < T; t++) {
+        const int       n_kv = cnt[t] > 0 ? cnt[t] : pos0 + t + 1;
+        const int32_t * st   = sel + (size_t) t * sel_w;
+        for (int h = 0; h < H; h++) {
+            const float * qd = q + (size_t) t * qs + (size_t) h * qh;
+            const int     hk = h / (H / HK);
+            double        mx = -INFINITY, sum = 0, se = 0, sr = 0;
+            for (int j = 0; j < n_kv; j++) {
+                const int p = cnt[t] > 0 ? st[j] : j;
+                double    d = 0;
+                for (int i = 0; i < D; i++) {
+                    d += (double) qd[i] * (double) kc[(size_t) p * kvw + hk * D + i];
+                }
+                sc[j] = d / 16.0;
+                mx    = sc[j] > mx ? sc[j] : mx;
+            }
+            memset(ref, 0, sizeof(double) * D);
+            for (int j = 0; j < n_kv; j++) {
+                const int p = cnt[t] > 0 ? st[j] : j;
+                sc[j]       = exp(sc[j] - mx);
+                sum += sc[j];
+                for (int i = 0; i < D; i++) {
+                    ref[i] += sc[j] * (double) vc[(size_t) p * kvw + hk * D + i];
+                }
+            }
+            for (int i = 0; i < D; i++) {
+                const double r = ref[i] / sum, got = o[(size_t) t * os + (size_t) h * D + i];
+                se += (got - r) * (got - r);
+                sr += r * r;
+            }
+            const double e = sqrt(se / (sr > 0 ? sr : 1));
+            worst          = isnan(e) || e > worst ? e : worst;
+        }
+    }
+    // half-precision queries and softmax weights: about 1e-3 expected
+    const bool pass = ok && worst < 5e-3;
+    printf("%s  attention: %d tokens at position %d, query scale %.1f: error %.2e", pass ? "ok  " : "FAIL", T, pos0, q_amp, worst);
+    if (bench) {
+        printf(", %.2f ms (%.3f ms per token)", dt * 1e3, dt * 1e3 / T);
+    }
+    printf("%s\n", ok ? "" : " (refused)");
+    ts->fails += !pass;
+    void * bufs[5]  = { q, kc, vc, sel, o };
+    size_t sizes[5] = { b_q, b_k, b_v, b_sel, b_o };
+    for (int i = 0; i < 5; i++) {
+        q4e_metal_unregister(ts->g, bufs[i], sizes[i]);
+        free(bufs[i]);
+    }
+    free(sc);
+    free(ref);
+}
+
+static void run_attn(test_t * ts, bool bench) {
+    run_attn_case(ts, 1, 0, 1.0f, false);     // one key
+    run_attn_case(ts, 16, 0, 1.0f, false);    // less than a tile
+    run_attn_case(ts, 77, 30, 1.0f, false);   // tile edges
+    run_attn_case(ts, 77, 2500, 1.0f, false); // long selections
+    run_attn_case(ts, 77, 700, 8.0f, false);  // sharp softmax: scores up to about 100
+    run_attn_case(ts, 77, 700, 0.05f, false); // flat softmax
+    run_attn_case(ts, 300, 1700, 1.0f, false);
+    if (bench) {
+        // a prompt chunk: 1,024 tokens after 1,024, all reading every position before them
+        for (int i = 0; i < 3; i++) {
+            run_attn_case(ts, 1024, 1024, 1.0f, true);
+        }
+    }
+}
+
 int main(int argc, char ** argv) {
     if (argc < 2) {
         fprintf(stderr, "usage: test-metal MODEL.gguf [--bench]\n");
@@ -466,6 +582,7 @@ int main(int argc, char ** argv) {
     }
     run_lifecycle(&ts);
     run_gdn(&ts);
+    run_attn(&ts, bench);
     run_experts(&ts, 0);  // IQ4_XS gate and up, Q5_K down
     run_experts(&ts, 10); // Q4_K gate and up, Q5_K down
     if (bench) {
