@@ -20,7 +20,7 @@
 #ifndef MAX_BATCH
 #define MAX_BATCH 32 // tokens per chunk of a prompt on the CPU
 #endif
-#define MAX_CHUNK 512 // tokens per chunk with the GPU: nearly every expert of a layer is used once per chunk
+#define MAX_CHUNK Q4E_GPU_CHUNK_MAX // most tokens per chunk with the GPU (the chunk is m->gpu_chunk): nearly every expert of a layer is used once per chunk
 _Static_assert(MAX_BATCH <= MAX_CHUNK, "the per-chunk arrays are sized MAX_CHUNK, so MAX_BATCH must not be larger");
 #ifndef GPU_MIN
 #define GPU_MIN 16 // matrix products with fewer inputs stay on the CPU (from 16 tokens the GPU is faster: TASKS.md 4.2)
@@ -124,6 +124,7 @@ struct q4e_ctx {
 
     q4e_metal * gpu;   // NULL: all on the CPU
     int         chunk; // tokens per chunk of a prompt
+    float *     gdn_block; // the recurrent states of all DeltaNet layers, shared with the GPU
 
     // experts on the GPU (with a GPU only): per (token, expert) pair its gate and up rows, three index arrays (token, pair,
     // output row), and the table of the experts of the layer in work
@@ -476,6 +477,88 @@ static void gdn_task(void * vctx, int begin, int end, int thread) {
     }
 }
 
+// the loops of a DeltaNet layer around the recurrence, split over the threads; each value is computed exactly as in one
+// thread: the causal conv by channel (each channel keeps its own history, token after token), the rest by token
+static void gdn_conv_task(void * vctx, int begin, int end, int thread) {
+    (void) thread;
+    gdn_ctx *     g  = vctx;
+    q4e_ctx *     c  = g->c;
+    layer_t *     l  = g->l;
+    const int     ch = c->conv_ch, K = c->conv_k, nh = K - 1;
+    const float * cw = l->conv1d.data;
+    // a block of neighbouring channels, token after token: each token's inputs are read as one contiguous row (a token's
+    // row is BIG floats away from the next, so walking one channel through all tokens would miss the cache every time)
+    enum { BLOCK = 256 };
+    float hist[16][BLOCK];
+    for (int i0 = begin; i0 < end; i0 += BLOCK) {
+        const int n = end - i0 < BLOCK ? end - i0 : BLOCK;
+        for (int k = 0; k < nh; k++) {
+            memcpy(hist[k], l->conv_hist + (size_t) k * ch + i0, sizeof(float) * (size_t) n);
+        }
+        for (int t = 0; t < g->T; t++) {
+            const float * x = c->big + (size_t) t * BIG + i0;
+            float *       y = c->big2 + (size_t) t * BIG + i0;
+            for (int j = 0; j < n; j++) {
+                const float * w   = cw + (size_t) (i0 + j) * K;
+                float         sum = 0;
+                for (int k = 0; k < nh; k++) {
+                    sum += hist[k][j] * w[k];
+                }
+                y[j] = siluf(sum + x[j] * w[nh]);
+            }
+            // the history moves on by one
+            for (int k = 0; k + 1 < nh; k++) {
+                memcpy(hist[k], hist[k + 1], sizeof(float) * (size_t) n);
+            }
+            memcpy(hist[nh - 1], x, sizeof(float) * (size_t) n);
+        }
+        for (int k = 0; k < nh; k++) {
+            memcpy(l->conv_hist + (size_t) k * ch + i0, hist[k], sizeof(float) * (size_t) n);
+        }
+    }
+}
+
+// per token: beta and the decay from c->blk into c->small, then the L2 norms of q and k in the conv output
+static void gdn_prep_task(void * vctx, int begin, int end, int thread) {
+    (void) thread;
+    gdn_ctx *     g  = vctx;
+    q4e_ctx *     c  = g->c;
+    const int     ds = c->d_state, n_k = c->k_heads * ds, ne = c->n_embd;
+    const float * dt = g->l->ssm_dt.data, * a = g->l->ssm_a.data;
+    for (int t = begin; t < end; t++) {
+        const float * ba = c->blk + (size_t) t * ne;
+        float *       bg = c->small + (size_t) t * SMALL;
+        for (int h = 0; h < c->v_heads; h++) {
+            bg[h]       = sigmoidf(ba[h]);
+            bg[128 + h] = softplusf(ba[c->v_heads + h] + dt[h]) * a[h];
+        }
+        float * conv = c->big2 + (size_t) t * BIG;
+        for (int h = 0; h < c->k_heads; h++) {
+            l2_norm(conv + h * ds, ds, c->eps);
+            l2_norm(conv + n_k + h * ds, ds, c->eps);
+        }
+    }
+}
+
+// per token: the RMS norm of each head's output, gated by z
+static void gdn_post_task(void * vctx, int begin, int end, int thread) {
+    (void) thread;
+    gdn_ctx *     g  = vctx;
+    q4e_ctx *     c  = g->c;
+    const int     ds = c->d_state, ch = c->conv_ch;
+    const float * nw = g->l->ssm_norm.data;
+    for (int t = begin; t < end; t++) {
+        float *       attn = c->gate + (size_t) t * c->hc_dim;
+        const float * z    = c->big + (size_t) t * BIG + ch;
+        for (int h = 0; h < c->v_heads; h++) {
+            rms_norm(attn + h * ds, nw, attn + h * ds, ds, c->eps);
+            for (int j = 0; j < ds; j++) {
+                attn[h * ds + j] *= sigmoidf(z[h * ds + j]);
+            }
+        }
+    }
+}
+
 // input c->mixed, output c->blk
 static void layer_gdn(q4e_ctx * c, layer_t * l, int T, int il) {
     const int ds = c->d_state, ch = c->conv_ch, n_v = c->v_heads * ds, n_k = c->k_heads * ds, ne = c->n_embd;
@@ -487,58 +570,24 @@ static void layer_gdn(q4e_ctx * c, layer_t * l, int T, int il) {
     tap(c, "z", il, c->big + ch, n_v);
 
     const uint64_t t_rec = tnow();
-    const float *  dt    = l->ssm_dt.data;
-    const float *  a     = l->ssm_a.data;
-    const float * cw = l->conv1d.data;
-    const int     nh = c->conv_k - 1;
-    for (int t = 0; t < T; t++) {
-        const float * ba = c->blk + (size_t) t * ne;
-        float *       bg = c->small + (size_t) t * SMALL;
-        for (int h = 0; h < c->v_heads; h++) {
-            bg[h]       = sigmoidf(ba[h]);
-            bg[128 + h] = softplusf(ba[c->v_heads + h] + dt[h]) * a[h];
-        }
-
-        // causal conv over the last conv_k inputs of each channel, then the history moves on by one
-        const float * qkvz = c->big + (size_t) t * BIG;
-        float *       conv = c->big2 + (size_t) t * BIG;
-        for (int i = 0; i < ch; i++) {
-            float sum = 0;
-            for (int k = 0; k < nh; k++) {
-                sum += l->conv_hist[k * ch + i] * cw[i * c->conv_k + k];
-            }
-            conv[i] = siluf(sum + qkvz[i] * cw[i * c->conv_k + nh]);
-        }
-        memmove(l->conv_hist, l->conv_hist + ch, sizeof(float) * (size_t) ch * (size_t) (nh - 1));
-        memcpy(l->conv_hist + (size_t) (nh - 1) * (size_t) ch, qkvz, sizeof(float) * (size_t) ch);
-        if (t == 0) {
-            tap(c, "conv_output_silu", il, conv, ch);
-        }
-        for (int h = 0; h < c->k_heads; h++) {
-            l2_norm(conv + h * ds, ds, c->eps);
-            l2_norm(conv + n_k + h * ds, ds, c->eps);
-        }
-    }
+    gdn_ctx        g     = { c, l, T };
+    // causal conv over the last conv_k inputs of each channel, the history moving on by one per token
+    q4e_pool_run(c->pool, ch, 256, gdn_conv_task, &g);
+    tap(c, "conv_output_silu", il, c->big2, ch);
+    q4e_pool_run(c->pool, T, 4, gdn_prep_task, &g);
     tap(c, "beta_sigmoid", il, c->small, c->v_heads);
     tap(c, "gate", il, c->small + 128, c->v_heads);
     tap(c, "q_conv_predelta", il, c->big2, n_k);
     tap(c, "k_conv_predelta", il, c->big2 + n_k, n_k);
 
-    gdn_ctx g = { c, l, T };
-    q4e_pool_run(c->pool, c->v_heads, 2, gdn_task, &g);
+    // long chunks: the recurrence on the GPU, one simdgroup per state row (float, a different summation order than the CPU)
+    if (!(c->gpu && T >= GPU_MIN &&
+          q4e_metal_gdn(c->gpu, l->gdn_state, c->v_heads, c->k_heads, ds, T, c->big2, BIG, c->small, SMALL, c->gate, (size_t) c->hc_dim))) {
+        q4e_pool_run(c->pool, c->v_heads, 2, gdn_task, &g);
+    }
     tap(c, "attn_output", il, c->gate, n_v);
 
-    const float * nw = l->ssm_norm.data;
-    for (int t = 0; t < T; t++) {
-        float *       attn = c->gate + (size_t) t * c->hc_dim;
-        const float * z    = c->big + (size_t) t * BIG + ch;
-        for (int h = 0; h < c->v_heads; h++) {
-            rms_norm(attn + h * ds, nw, attn + h * ds, ds, c->eps);
-            for (int j = 0; j < ds; j++) {
-                attn[h * ds + j] *= sigmoidf(z[h * ds + j]);
-            }
-        }
-    }
+    q4e_pool_run(c->pool, T, 4, gdn_post_task, &g);
     tap(c, "final_output", il, c->gate, n_v);
     c->prof.gdn_rec += tnow() - t_rec;
 
@@ -909,9 +958,13 @@ static bool layer_ffn(q4e_ctx * c, layer_t * l, int T, int il) {
     const uint8_t * slots[256];
     bool            fresh[256];
     // a long chunk uses nearly all experts of every layer: the cache streams instead of evicting (TASKS.md 4.2 stage 3)
+    const uint64_t read0 = q4e_cache_get_stats(c->m->cache).read_ns;
     if (!q4e_cache_start(c->m->cache, il, uid, n_u, slots, fresh, T >= 128)) {
         return false;
     }
+    // q4e_cache_start first waits for the prefetch of this layer (stage 4a): that is SSD wait, not router work
+    const uint64_t start_wait = q4e_cache_get_stats(c->m->cache).read_ns - read0;
+    c->prof.expert_wait += start_wait;
     int order[256], n_hit = 0;
     for (int u = 0; u < n_u; u++) {
         if (!fresh[u]) {
@@ -924,7 +977,7 @@ static bool layer_ffn(q4e_ctx * c, layer_t * l, int T, int il) {
         }
     }
     const uint64_t t_comp = tnow();
-    c->prof.router += t_comp - t_ffn;
+    c->prof.router += t_comp - t_ffn - (start_wait < t_comp - t_ffn ? start_wait : t_comp - t_ffn);
     // long chunks: the experts run on the GPU, the cached ones first, committed while the shared expert runs and the others
     // are read; anything the GPU refuses runs on the CPU
     int  max_hit = 0, max_rest = 0;
@@ -1252,7 +1305,7 @@ q4e_ctx * q4e_ctx_create(q4e_model * m, const q4e_ctx_params * params, char * er
     c->ple_eos     = (int64_t) eos;
     c->ple_n_heads = (c->ple_ngram - 1) * c->ple_per_gram;
     if (c->hc > MAX_HC || c->n_used > MAX_USED || c->ple_n_heads > MAX_PLE || c->ple_ngram > 8 || c->hc_dim > MAX_COLS ||
-        c->d_state > 512 || c->v_heads > 128 || c->n_ff > MAX_COLS || c->ple_n_heads * c->ple_dim != c->n_embd || c->idx_dim > 512 ||
+        c->d_state > 512 || c->v_heads > 128 || c->conv_k < 2 || c->conv_k > 16 || c->n_ff > MAX_COLS || c->ple_n_heads * c->ple_dim != c->n_embd || c->idx_dim > 512 ||
         c->idx_dim % 8 != 0 || c->d_head % 8 != 0 || 2 * c->n_head_kv * c->d_head > c->hc_dim) {
         snprintf(err, err_size, "model parameters out of range");
         goto fail;
@@ -1281,6 +1334,7 @@ q4e_ctx * q4e_ctx_create(q4e_model * m, const q4e_ctx_params * params, char * er
     }
 
     const size_t kv_row = (size_t) c->n_head_kv * (size_t) c->d_head;
+    int          n_recr = 0;
     for (int il = 0; il < c->n_layer; il++) {
         layer_t * l = &c->layers[il];
         uint64_t  v = 0;
@@ -1311,9 +1365,10 @@ q4e_ctx * q4e_ctx_create(q4e_model * m, const q4e_ctx_params * params, char * er
                  get_w(c, &l->ssm_a, "blk.%d.ssm_a", il, err, err_size) &&
                  get_w(c, &l->ssm_norm, "blk.%d.ssm_norm.weight", il, err, err_size) &&
                  get_w(c, &l->ssm_out, "blk.%d.ssm_out.weight", il, err, err_size);
-            l->gdn_state = alloc_f(c, (size_t) c->v_heads * (size_t) c->d_state * (size_t) c->d_state);
+            // the recurrent state of all DeltaNet layers is one block, shared with the GPU (see below)
+            n_recr++;
             l->conv_hist = alloc_f(c, (size_t) (c->conv_k - 1) * (size_t) c->conv_ch);
-            ok = ok && l->gdn_state && l->conv_hist && l->conv1d.type == Q4E_T_F32 && l->qkv_gate.rows == c->conv_ch + c->v_heads * c->d_state;
+            ok = ok && l->conv_hist && l->conv1d.type == Q4E_T_F32 && l->qkv_gate.rows == c->conv_ch + c->v_heads * c->d_state;
         } else if (ok) {
             ok = get_w(c, &l->attn_q, "blk.%d.attn_q.weight", il, err, err_size) &&
                  get_w(c, &l->attn_k, "blk.%d.attn_k.weight", il, err, err_size) &&
@@ -1368,7 +1423,20 @@ q4e_ctx * q4e_ctx_create(q4e_model * m, const q4e_ctx_params * params, char * er
     }
     // exact mode keeps everything on the CPU
     c->gpu   = params->exact ? NULL : m->gpu;
-    c->chunk = c->gpu ? MAX_CHUNK : MAX_BATCH;
+    {
+        const size_t per = (size_t) c->v_heads * (size_t) c->d_state * (size_t) c->d_state;
+        c->gdn_block     = alloc_g(c, per * (size_t) (n_recr > 0 ? n_recr : 1));
+        if (!c->gdn_block) {
+            snprintf(err, err_size, "out of memory");
+            goto fail;
+        }
+        for (int il = 0, k = 0; il < c->n_layer; il++) {
+            if (c->layers[il].recr) {
+                c->layers[il].gdn_state = c->gdn_block + per * (size_t) k++;
+            }
+        }
+    }
+    c->chunk = c->gpu ? m->gpu_chunk : MAX_BATCH;
     c->sel_w = c->idx_top_k + c->kpool;
     const size_t B = (size_t) c->chunk, n_ctx = (size_t) params->n_ctx;
     c->n_threads  = q4e_pool_n_threads(c->pool);
@@ -1446,7 +1514,6 @@ void q4e_ctx_free(q4e_ctx * c) {
     }
     for (int il = 0; c->layers && il < c->n_layer; il++) {
         layer_t * l = &c->layers[il];
-        free(l->gdn_state);
         free(l->conv_hist);
         free(l->ple_hist);
         free(l->ple_conv1d);
@@ -1486,6 +1553,7 @@ void q4e_ctx_free(q4e_ctx * c) {
     free(c->pair_k);
     free(c->ple_rows);
     free(c->inject);
+    free(c->gdn_block);
     free(c->moe_g);
     free(c->moe_u);
     free(c->moe_idx);

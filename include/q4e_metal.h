@@ -44,3 +44,10 @@ bool q4e_metal_moe(q4e_metal * g, const uint32_t type[3], const void * w, int n_
 
 // waits for the work q4e_metal_moe committed without waiting; true if there was none or it succeeded
 bool q4e_metal_wait(q4e_metal * g);
+
+// the Gated DeltaNet recurrence of one layer for T tokens, in float: per value head h a ds x ds state (state, [n_heads][ds][ds],
+// updated in place), per token M = decay M, delta = (v - M k) beta, M += delta k^T, y = M q / sqrt(ds); x holds per token q and k
+// of the k_heads key heads (head h uses key head h % k_heads) and then v of the value heads; bg holds per token beta[h] and,
+// from index 128, the log of the decay; all four must lie in registered memory; ds must be 128 (else false); waits for the result
+bool q4e_metal_gdn(q4e_metal * g, float * state, int n_heads, int k_heads, int ds, int T, const float * x, size_t x_stride, const float * bg,
+                   size_t bg_stride, float * y, size_t y_stride);

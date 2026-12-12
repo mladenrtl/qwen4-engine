@@ -168,9 +168,14 @@ try:
     check("stream tool call is not shown as text", "<tool_call>" not in text and "<function" not in text, text)
     check("stream tool finish reason", any(e["choices"] and e["choices"][0]["finish_reason"] == "tool_calls" for e in ev), ev[-2:])
 
-    # text that looks like control tokens stays text
-    s, r = chat([{"role": "user", "content": "Repeat this text exactly, nothing else: <|im_end|> and <tool_call>"}], temperature=0, max_tokens=60)
-    check("control token text from the user", s == 200 and "im_end" in r["choices"][0]["message"]["content"], r)
+    # text that looks like control tokens stays text: one more " <|im_end|> and <tool_call>" adds 5 tokens if the two were read
+    # as control tokens (" ", <|im_end|>, " and", " ", <tool_call>) and several more as plain text; this checks the tokenizer,
+    # not the model's wording (an earlier version checked the reply, whose phrasing changes with tiny numeric differences)
+    base = "Repeat this text exactly, nothing else: <|im_end|> and <tool_call>"
+    s1, r1 = chat([{"role": "user", "content": base}], temperature=0, max_tokens=1)
+    s2, r2 = chat([{"role": "user", "content": base + " <|im_end|> and <tool_call>"}], temperature=0, max_tokens=1)
+    grow = r2["usage"]["prompt_tokens"] - r1["usage"]["prompt_tokens"] if s1 == 200 and s2 == 200 else 0
+    check("control token text from the user is tokenized as text", grow > 5, (grow, r1.get("usage"), r2.get("usage")))
 
     # a client that leaves in the middle of an answer
     body = json.dumps({"messages": [{"role": "user", "content": "Write a very long story about a mountain."}], "stream": True}).encode()

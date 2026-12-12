@@ -11,8 +11,8 @@
 
 #define PAGE        16384
 #define MAX_ROW_BUF 8192
-// the larger prompt chunks of the GPU path and the Metal runtime; measured in TASKS.md 4.2
-#define GPU_RESERVE (320ull << 20)
+// the larger prompt chunks of the GPU path and the Metal runtime: 320 MiB for 512-token chunks (TASKS.md 4.2), in proportion
+#define GPU_RESERVE_PER_TOKEN (640ull << 10)
 
 static const char * EXPERT_PARTS[Q4E_EXPERT_PARTS] = { "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps" };
 
@@ -28,6 +28,7 @@ q4e_params q4e_params_default(void) {
         .n_io_threads    = 8,
         .wire            = true,
         .gpu             = true,
+        .gpu_chunk       = Q4E_GPU_CHUNK_DEFAULT,
         .trace_path      = NULL,
     };
 }
@@ -191,7 +192,8 @@ q4e_model * q4e_model_open(const char * path, const char * ple_path, const q4e_p
         if (!m->gpu) {
             fprintf(stderr, "q4e: no GPU, prompts run on the CPU: %s\n", gerr);
         } else {
-            m->runtime_reserve += GPU_RESERVE;
+            m->gpu_chunk = params->gpu_chunk < 64 ? 64 : params->gpu_chunk > Q4E_GPU_CHUNK_MAX ? Q4E_GPU_CHUNK_MAX : params->gpu_chunk;
+            m->runtime_reserve += (uint64_t) m->gpu_chunk * GPU_RESERVE_PER_TOKEN;
         }
     }
 

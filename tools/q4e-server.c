@@ -1,5 +1,5 @@
 // HTTP server with the OpenAI-style chat API for the engine: one model, one request at a time
-// usage: q4e-server MODEL.gguf [--host 127.0.0.1] [--port 8080] [--ctx N] [--limit GIB] [--think] [--api-key KEY] [--cors ORIGIN] [--coarse] [--no-gpu] [--snapshots DIR] [--snapshot-gb N]
+// usage: q4e-server MODEL.gguf [--host 127.0.0.1] [--port 8080] [--ctx N] [--limit GIB] [--think] [--api-key KEY] [--cors ORIGIN] [--coarse] [--no-gpu] [--chunk N] [--snapshots DIR] [--snapshot-gb N]
 //   GET  /health, GET /v1/models, POST /v1/chat/completions (messages, tools, stream, max_tokens, temperature, top_p, top_k,
 //   min_p, presence_penalty, seed, stop, reasoning_effort or enable_thinking, tool_choice "auto" or "none")
 // --think  answers reason first unless the request says otherwise; --cors allows one browser origin ("*" for any)
@@ -1064,7 +1064,7 @@ static void handle(server * s, int fd) {
 
 int main(int argc, char ** argv) {
     if (argc < 2) {
-        fprintf(stderr, "usage: %s MODEL.gguf [--host 127.0.0.1] [--port 8080] [--ctx N] [--limit GIB] [--think] [--api-key KEY] [--cors ORIGIN] [--coarse] [--no-gpu] [--snapshots DIR] [--snapshot-gb N]\n",
+        fprintf(stderr, "usage: %s MODEL.gguf [--host 127.0.0.1] [--port 8080] [--ctx N] [--limit GIB] [--think] [--api-key KEY] [--cors ORIGIN] [--coarse] [--no-gpu] [--chunk N] [--snapshots DIR] [--snapshot-gb N]\n",
                 argv[0]);
         return 1;
     }
@@ -1098,6 +1098,8 @@ int main(int argc, char ** argv) {
             cp.n_ctx = atoi(v);
         } else if (strcmp(a, "--limit") == 0) {
             mp.mem_limit = (uint64_t) (atof(v) * 1073741824.0);
+        } else if (strcmp(a, "--chunk") == 0) {
+            mp.gpu_chunk = atoi(v);
         } else if (strcmp(a, "--api-key") == 0) {
             s.api_key = v;
         } else if (strcmp(a, "--cors") == 0) {
@@ -1183,8 +1185,9 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "cannot listen on %s:%d: %s\n", host, port, strerror(errno));
         return 1;
     }
-    fprintf(stderr, "q4e-server: http://%s:%d/v1/chat/completions, context %d tokens, expert cache %.2f GiB, prompts on the %s%s\n", host, port,
-            cp.n_ctx, q4e_cache_bytes(s.m->cache) / 1073741824.0, q4e_ctx_gpu(s.c) ? "GPU" : "CPU", s.api_key ? ", API key required" : "");
+    fprintf(stderr, "q4e-server: http://%s:%d/v1/chat/completions, context %d tokens, expert cache %.2f GiB, prompts on the %s in chunks of %d tokens%s\n",
+            host, port, cp.n_ctx, q4e_cache_bytes(s.m->cache) / 1073741824.0, q4e_ctx_gpu(s.c) ? "GPU" : "CPU", q4e_ctx_chunk(s.c),
+            s.api_key ? ", API key required" : "");
     if (s.snap_max) {
         fprintf(stderr, "q4e-server: snapshots in %s, %d saved (%.2f of %.1f GiB)\n", s.snap_dir, s.n_snaps, snap_bytes(&s) / 1073741824.0,
                 s.snap_max / 1073741824.0);

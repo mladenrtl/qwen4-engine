@@ -9,6 +9,7 @@
 // - inputs: random, large (up to 1e6, beyond the half-precision range), a single outlier, zeros, alternating signs
 // - the same product twice gives the same bits
 // - buffers registered, used, unregistered and freed many times, so that addresses are reused
+// - the DeltaNet recurrence (q4e_metal_gdn): 32 value heads, 16 key heads, state 128, 100 tokens, against the same loop in double
 // - experts (q4e_metal_moe): real experts of two layers in a slab like the cache's, pair counts 0, 1, 31, 32, 33, 64, 100,
 //   scattered output rows, large inputs, submitted in two parts without waiting, against an exact gate, up, SwiGLU, down
 // Run it with MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 to have Metal check every GPU memory access as well.
@@ -328,6 +329,94 @@ static void run_experts(test_t * ts, int layer) {
     free(gd);
 }
 
+// the Gated DeltaNet recurrence on the GPU against the CPU formula in double precision: outputs and the final state
+static void run_gdn(test_t * ts) {
+    const int H = 32, HK = 16, ds = 128, T = 100, n_k = HK * ds;
+    const size_t xs = (size_t) (2 * n_k + H * ds) + 64, bs = 256, ys = (size_t) H * ds + 32;
+    size_t  b_state, b_x, b_bg, b_y;
+    float * state = alloc_pages((size_t) H * ds * ds, &b_state);
+    float * x     = alloc_pages((size_t) T * xs, &b_x);
+    float * bg    = alloc_pages((size_t) T * bs, &b_bg);
+    float * y     = alloc_pages((size_t) T * ys, &b_y);
+    double * ref  = malloc(sizeof(double) * (size_t) H * ds * ds);
+    for (size_t i = 0; i < (size_t) H * ds * ds; i++) {
+        state[i] = 0.1f * frand();
+        ref[i]   = state[i];
+    }
+    for (int t = 0; t < T; t++) {
+        float * xt = x + (size_t) t * xs;
+        for (int i = 0; i < 2 * n_k + H * ds; i++) {
+            xt[i] = frand();
+        }
+        // q and k are L2-normalized in the model, scaled by 1/sqrt(ds)
+        for (int hk = 0; hk < 2 * HK; hk++) {
+            double n2 = 0;
+            for (int i = 0; i < ds; i++) {
+                n2 += (double) xt[hk * ds + i] * xt[hk * ds + i];
+            }
+            for (int i = 0; i < ds; i++) {
+                xt[hk * ds + i] = (float) (xt[hk * ds + i] / sqrt(n2));
+            }
+        }
+        for (int h = 0; h < H; h++) {
+            bg[(size_t) t * bs + h]       = 0.5f + 0.5f * frand() * 0.9f; // beta in (0, 1)
+            bg[(size_t) t * bs + 128 + h] = -0.05f - 0.2f * fabsf(frand()); // log of the decay
+        }
+    }
+    bool ok = q4e_metal_register(ts->g, state, b_state) && q4e_metal_register(ts->g, x, b_x) && q4e_metal_register(ts->g, bg, b_bg) &&
+              q4e_metal_register(ts->g, y, b_y) && q4e_metal_gdn(ts->g, state, H, HK, ds, T, x, xs, bg, bs, y, ys);
+    double worst = 0, se_s = 0, sr_s = 0;
+    double * row = malloc(sizeof(double) * ds), * delta = malloc(sizeof(double) * ds);
+    for (int t = 0; ok && t < T; t++) {
+        const float * xt = x + (size_t) t * xs;
+        double        se = 0, sr = 0;
+        for (int h = 0; h < H; h++) {
+            const float * qd = xt + (h % HK) * ds, * kd = xt + n_k + (h % HK) * ds, * vd = xt + 2 * n_k + h * ds;
+            const double  beta = bg[(size_t) t * bs + h], decay = exp(bg[(size_t) t * bs + 128 + h]);
+            double *      M    = ref + (size_t) h * ds * ds;
+            for (int j = 0; j < ds; j++) {
+                double d = 0;
+                for (int i = 0; i < ds; i++) {
+                    M[j * ds + i] *= decay;
+                    d += M[j * ds + i] * kd[i];
+                }
+                delta[j] = (vd[j] - d) * beta;
+            }
+            for (int j = 0; j < ds; j++) {
+                double o = 0;
+                for (int i = 0; i < ds; i++) {
+                    M[j * ds + i] += delta[j] * kd[i];
+                    o += M[j * ds + i] * qd[i];
+                }
+                o /= sqrt((double) ds);
+                const double got = y[(size_t) t * ys + h * ds + j];
+                se += (got - o) * (got - o);
+                sr += o * o;
+            }
+        }
+        const double e = sqrt(se / (sr > 0 ? sr : 1));
+        worst          = isnan(e) || e > worst ? e : worst;
+    }
+    for (size_t i = 0; ok && i < (size_t) H * ds * ds; i++) {
+        se_s += (state[i] - ref[i]) * (state[i] - ref[i]);
+        sr_s += ref[i] * ref[i];
+    }
+    const double es   = sqrt(se_s / (sr_s > 0 ? sr_s : 1));
+    const bool   pass = ok && worst < 1e-4 && es < 1e-4; // float against double: about 1e-6 expected
+    printf("%s  DeltaNet recurrence: %d heads, state %d, %d tokens: output error %.2e, final state error %.2e%s\n", pass ? "ok  " : "FAIL", H, ds, T,
+           worst, es, ok ? "" : " (refused)");
+    ts->fails += !pass;
+    void * bufs[4] = { state, x, bg, y };
+    size_t sizes[4] = { b_state, b_x, b_bg, b_y };
+    for (int i = 0; i < 4; i++) {
+        q4e_metal_unregister(ts->g, bufs[i], sizes[i]);
+        free(bufs[i]);
+    }
+    free(ref);
+    free(row);
+    free(delta);
+}
+
 int main(int argc, char ** argv) {
     if (argc < 2) {
         fprintf(stderr, "usage: test-metal MODEL.gguf [--bench]\n");
@@ -376,6 +465,7 @@ int main(int argc, char ** argv) {
         run_case(&ts, &cases[ci], bench && cases[ci].pattern == RANDOM && cases[ci].T == 77);
     }
     run_lifecycle(&ts);
+    run_gdn(&ts);
     run_experts(&ts, 0);  // IQ4_XS gate and up, Q5_K down
     run_experts(&ts, 10); // Q4_K gate and up, Q5_K down
     if (bench) {

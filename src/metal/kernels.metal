@@ -416,6 +416,88 @@ kernel void q4e_swiglu(
     }
 }
 
+// the Gated DeltaNet recurrence over a chunk: per head a ds x ds state M, per token
+//   M = decay * M;  delta = (v - M k) * beta;  M += delta k^T;  out = M q / sqrt(ds)
+// row j of M depends only on itself and the token's k, q, v[j], beta and decay, so one simdgroup owns one row for all tokens;
+// each lane holds ds / 32 of its values, in float precision (as the CPU)
+typedef struct {
+    int32_t  n_heads;   // value heads
+    int32_t  k_heads;   // key heads: head h reads q and k of key head h % k_heads
+    int32_t  ds;        // state size, a multiple of 32, at most 512
+    int32_t  T;
+    uint64_t x_stride;  // floats between tokens in x: q of all key heads, then k, then v of all value heads
+    uint64_t bg_stride; // floats between tokens in bg: beta[h], then at 128 + h the log of the decay
+    uint64_t y_stride;  // floats between tokens in y
+} q4e_gdn_args;
+
+// PER = ds / 32 values of each row per lane, a compile-time constant so the row stays in registers (with a run-time count
+// the arrays went to memory and each step took about 18 us)
+template<int PER>
+kernel void q4e_gdn(
+        constant q4e_gdn_args & args,
+        device       float * state,
+        device const float * x,
+        device const float * bg,
+        device       float * y,
+        uint   tg   [[threadgroup_position_in_grid]],
+        ushort lane [[thread_index_in_simdgroup]],
+        ushort sg   [[simdgroup_index_in_threadgroup]]) {
+    // each simdgroup owns 8 neighbouring rows of one head: k and q are loaded once per token for 8 rows
+    constexpr int R  = 8;
+    constexpr int ds = 32 * PER;
+    const int     groups = ds / R;
+    const int     grp    = (int) tg * 4 + sg; // over all heads
+    if (grp >= args.n_heads * groups) {
+        return;
+    }
+    const int h = grp / groups, j0 = (grp % groups) * R, hk = h % args.k_heads, n_k = args.k_heads * ds;
+    device float * m = state + ((uint64_t) h * ds + j0) * ds;
+    float          r[R][PER];
+    FOR_UNROLL (int a = 0; a < R; a++) {
+        FOR_UNROLL (int e = 0; e < PER; e++) {
+            r[a][e] = m[a * ds + lane + 32 * e];
+        }
+    }
+    const float scale = 1.0f / sqrt((float) ds);
+    for (int t = 0; t < args.T; t++) {
+        device const float * xt = x + (uint64_t) t * args.x_stride;
+        float                k[PER], q[PER];
+        FOR_UNROLL (int e = 0; e < PER; e++) {
+            k[e] = xt[n_k + hk * ds + lane + 32 * e];
+            q[e] = xt[hk * ds + lane + 32 * e];
+        }
+        const float beta  = bg[(uint64_t) t * args.bg_stride + h];
+        const float decay = exp(bg[(uint64_t) t * args.bg_stride + 128 + h]);
+        float       out   = 0; // lane a keeps row a's output
+        FOR_UNROLL (int a = 0; a < R; a++) {
+            float d = 0;
+            FOR_UNROLL (int e = 0; e < PER; e++) {
+                r[a][e] *= decay;
+                d       += r[a][e] * k[e];
+            }
+            const float delta = (xt[2 * n_k + h * ds + j0 + a] - simd_sum(d)) * beta;
+            float       o     = 0;
+            FOR_UNROLL (int e = 0; e < PER; e++) {
+                r[a][e] += delta * k[e];
+                o       += r[a][e] * q[e];
+            }
+            o   = simd_sum(o);
+            out = lane == a ? o : out;
+        }
+        if (lane < R) {
+            y[(uint64_t) t * args.y_stride + h * ds + j0 + lane] = out * scale;
+        }
+    }
+    FOR_UNROLL (int a = 0; a < R; a++) {
+        FOR_UNROLL (int e = 0; e < PER; e++) {
+            m[a * ds + lane + 32 * e] = r[a][e];
+        }
+    }
+}
+
+typedef decltype(q4e_gdn<4>) q4e_gdn_t;
+template [[host_name("q4e_gdn_128")]] kernel q4e_gdn_t q4e_gdn<4>;
+
 typedef decltype(q4e_mm<block_q8_0, 2, dequantize_q8_0>) q4e_mm_t;
 
 template [[host_name("q4e_mm_q8_0")]]   kernel q4e_mm_t q4e_mm<block_q8_0,   2,  dequantize_q8_0>;

@@ -1,6 +1,6 @@
 // chat with the model in the terminal
 // usage: q4e-chat MODEL.gguf [-p PROMPT] [-s SYSTEM] [-n MAX_TOKENS] [--temp T] [--top-k K] [--top-p P] [--min-p P]
-//                 [--presence X] [--seed N] [--greedy] [--think] [--limit GIB] [--ctx N] [--coarse] [--no-gpu] [--trace FILE]
+//                 [--presence X] [--seed N] [--greedy] [--think] [--limit GIB] [--ctx N] [--coarse] [--no-gpu] [--chunk N] [--trace FILE]
 //                 [--tools FILE] [--tool-cmd CMD]
 // with -p it answers once and exits; without it, it reads one message per line until an empty line
 // --tools: a JSON array of tool definitions (OpenAI form); when the model calls a tool, the call is printed
@@ -115,7 +115,7 @@ int main(int argc, char ** argv) {
     if (argc < 2) {
         fprintf(stderr,
                 "usage: %s MODEL.gguf [-p PROMPT] [-s SYSTEM] [-n MAX_TOKENS] [--temp T] [--top-k K] [--top-p P] [--min-p P]\n"
-                "       [--presence X] [--seed N] [--greedy] [--think] [--limit GIB] [--ctx N] [--coarse] [--no-gpu] [--trace FILE]\n"
+                "       [--presence X] [--seed N] [--greedy] [--think] [--limit GIB] [--ctx N] [--coarse] [--no-gpu] [--chunk N] [--trace FILE]\n"
                 "       [--tools FILE] [--tool-cmd CMD]\n",
                 argv[0]);
         return 1;
@@ -168,6 +168,8 @@ int main(int argc, char ** argv) {
             sp.seed = strtoull(v, NULL, 10);
         } else if (strcmp(a, "--limit") == 0) {
             mp.mem_limit = (uint64_t) (atof(v) * 1073741824.0);
+        } else if (strcmp(a, "--chunk") == 0) {
+            mp.gpu_chunk = atoi(v);
         } else if (strcmp(a, "--ctx") == 0) {
             cp.n_ctx = atoi(v);
         } else if (strcmp(a, "--trace") == 0) {

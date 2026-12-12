@@ -8,12 +8,19 @@
 #include <stddef.h>
 #include <stdint.h>
 
+// tokens per prompt chunk with the GPU: q4e_params.gpu_chunk, from 64 to Q4E_GPU_CHUNK_MAX (the size of the per-chunk arrays);
+// a larger chunk reads each expert from the SSD for more tokens, so prompts get faster, but its buffers come out of the expert
+// cache, so generation gets a little slower (TASKS.md 4.3)
+#define Q4E_GPU_CHUNK_DEFAULT 1024
+#define Q4E_GPU_CHUNK_MAX     2048
+
 typedef struct {
     uint64_t     mem_limit;       // hard cap for the whole process, bytes
     uint64_t     runtime_reserve; // kept free of weights: attention cache, layer state, scratch
     int          n_io_threads;
     bool         wire;            // wire the dense weights and the expert cache
     bool         gpu;             // long prompts on the GPU (Metal), if there is one
+    int          gpu_chunk;       // tokens per prompt chunk with the GPU, 64 .. Q4E_GPU_CHUNK_MAX
     const char * trace_path;      // expert request trace, or NULL
 } q4e_params;
 
@@ -36,6 +43,7 @@ typedef struct {
     q4e_cache * cache;
     q4e_metal * gpu;         // NULL: everything on the CPU
     bool        gpu_experts; // the expert cache is shared with the GPU too
+    int         gpu_chunk;   // tokens per prompt chunk with the GPU (0 without one)
     uint64_t    dense_bytes; // wired
     uint64_t    runtime_reserve;
 } q4e_model;
