@@ -29,6 +29,9 @@ llama.cpp Metal and mean KL of the next-token distribution, from `build/test-for
 | 2026-12-11 | 4c: DeltaNet recurrence on the GPU | [4c-deltanet](entries/2026-12-11-4c-deltanet.md) | 117.3-117.5 | not measured | not measured | `--gap 100` KL 0.039; `--batch` 120 of 133, KL 0.116 |
 | 2026-12-11 | 4c: prompt chunk 512 -> 1,024 | [4c-chunk-size](entries/2026-12-11-4c-chunk-size.md) | 163.5 (2026-12-12 profile) | 17.2 (-4%) | 9.68-9.74 GiB | `--gap 100` KL 0.039 |
 | 2026-12-12 | 4d: attention on the GPU | [4d-attention](entries/2026-12-12-4d-attention.md) | 186-216 | 17.2 (profile; unchanged) | 9.68 GiB | `--gap 100` 24 of 26, KL 0.068; `--batch` 119 of 133, KL 0.129 |
+| 2026-12-12 | 4.4 step 2a: one-token experts and hyper-connections on all threads | [4.4-one-token-threads](entries/2026-12-12-4.4-one-token-threads.md) | 205-208 (unchanged) | **17.3-18.9** (was 16.9-17.1) | 9.68 GiB | identical output |
+
+Measurements without an engine change: [4.4 step 1, GPU for generation?](entries/2026-12-12-4.4-gpu-generation-check.md) (no: the CPU already reads at 124 GB/s, the GPU at 128).
 
 Serving with pi (server and agent end to end): [2026-12-12 pi context test](entries/2026-12-12-pi-context-test.md).
 pi-sized first request (7,241 tokens, 6 tools, `--ctx 32768`): CPU path 290 s, stage 2 168 s, 3a 138 s, 3b 88 s,

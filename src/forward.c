@@ -354,16 +354,18 @@ typedef struct {
     const float * inject; // hc_combine: the stream weights
 } hc_ctx;
 
-// the per-token loops of the hyper-connections, split over the threads by token; each token is computed exactly as before
+// the per-token loops of the hyper-connections, split over the threads by (token, stream) or (token, block of HC_BLOCK
+// values), so that one token (generation) uses every thread too; each value is computed exactly as in one loop
+#define HC_BLOCK 256 // a multiple of 4: axpy takes the same vector path on a block as on the whole row
+
 static void hc_norm_task(void * vctx, int begin, int end, int thread) {
     (void) thread;
     const hc_ctx * h  = vctx;
     q4e_ctx *      c  = h->c;
     const int      ne = c->n_embd, hd = c->hc_dim;
-    for (int t = begin; t < end; t++) {
-        for (int s = 0; s < c->hc; s++) {
-            rms_norm(c->res + (size_t) t * hd + s * ne, h->gamma + s * ne, c->xn + (size_t) t * hd + s * ne, ne, c->eps);
-        }
+    for (int i = begin; i < end; i++) {
+        const int t = i / c->hc, s = i % c->hc;
+        rms_norm(c->res + (size_t) t * hd + s * ne, h->gamma + s * ne, c->xn + (size_t) t * hd + s * ne, ne, c->eps);
     }
 }
 
@@ -371,11 +373,12 @@ static void hc_gate_task(void * vctx, int begin, int end, int thread) {
     (void) thread;
     const hc_ctx * h  = vctx;
     q4e_ctx *      c  = h->c;
-    const int      ne = c->n_embd, hc = c->hc, hd = c->hc_dim;
-    for (int t = begin; t < end; t++) {
+    const int      ne = c->n_embd, hc = c->hc, hd = c->hc_dim, nb = (ne + HC_BLOCK - 1) / HC_BLOCK;
+    for (int b = begin; b < end; b++) {
+        const int     t = b / nb, i0 = (b % nb) * HC_BLOCK, i1 = i0 + HC_BLOCK < ne ? i0 + HC_BLOCK : ne;
         const float * xn = c->xn + (size_t) t * hd, * gate = c->gate + (size_t) t * hd;
         float *       mixed = c->mixed + (size_t) t * ne;
-        for (int i = 0; i < ne; i++) {
+        for (int i = i0; i < i1; i++) {
             float sum = 0;
             for (int s = 0; s < hc; s++) {
                 sum += xn[s * ne + i] * sigmoidf(gate[s * ne + i]);
@@ -387,20 +390,24 @@ static void hc_gate_task(void * vctx, int begin, int end, int thread) {
 
 static void hc_combine_task(void * vctx, int begin, int end, int thread) {
     (void) thread;
-    const hc_ctx * h = vctx;
-    q4e_ctx *      c = h->c;
-    for (int t = begin; t < end; t++) {
-        for (int s = 0; s < c->hc; s++) {
-            axpy(c->res + (size_t) t * c->hc_dim + s * c->n_embd, 2.0f * sigmoidf(h->inject[t * MAX_HC + s]), c->blk + (size_t) t * c->n_embd, c->n_embd);
-        }
+    const hc_ctx * h  = vctx;
+    q4e_ctx *      c  = h->c;
+    const int      ne = c->n_embd, nb = (ne + HC_BLOCK - 1) / HC_BLOCK;
+    for (int b = begin; b < end; b++) {
+        const int t = b / (c->hc * nb), s = b / nb % c->hc, i0 = (b % nb) * HC_BLOCK, n = i0 + HC_BLOCK < ne ? HC_BLOCK : ne - i0;
+        axpy(c->res + (size_t) t * c->hc_dim + s * ne + i0, 2.0f * sigmoidf(h->inject[t * MAX_HC + s]), c->blk + (size_t) t * ne + i0, n);
     }
+}
+
+static int hc_blocks(const q4e_ctx * c) {
+    return (c->n_embd + HC_BLOCK - 1) / HC_BLOCK;
 }
 
 // mixes the streams of every token into one input in c->mixed; inject [T][MAX_HC] are the scatter weights of the block output, or NULL
 static void hc_mix(q4e_ctx * c, const wt * w_norm, const wt * w_down, const wt * w_up, int T, float * inject, int il) {
     const int ne = c->n_embd, hc = c->hc, hd = c->hc_dim;
     hc_ctx    h  = { c, w_norm->data, NULL };
-    q4e_pool_run(c->pool, T, 4, hc_norm_task, &h);
+    q4e_pool_run(c->pool, T * c->hc, 1, hc_norm_task, &h);
     tap(c, "hc_norm", il, c->xn, hd);
 
     // the low-rank rows, then one inject row per stream
@@ -424,14 +431,14 @@ static void hc_mix(q4e_ctx * c, const wt * w_norm, const wt * w_down, const wt *
     mvb(c, w_up, c->big, BIG, c->gate, (size_t) hd, T);
     tap(c, "hc_gate", il, c->gate, hd);
 
-    q4e_pool_run(c->pool, T, 4, hc_gate_task, &h);
+    q4e_pool_run(c->pool, T * hc_blocks(c), 1, hc_gate_task, &h);
     tap(c, "hc_mixed", il, c->mixed, ne);
 }
 
 // every stream adds the block output in c->blk, scaled by its own weight
 static void hc_combine(q4e_ctx * c, int T, const float * inject, int il) {
     hc_ctx h = { c, NULL, inject };
-    q4e_pool_run(c->pool, T, 4, hc_combine_task, &h);
+    q4e_pool_run(c->pool, T * c->hc * hc_blocks(c), 1, hc_combine_task, &h);
     tap(c, "hc_combine", il, c->res, c->hc_dim);
 }
 
@@ -860,6 +867,63 @@ static void moe_task(void * vctx, int begin, int end, int thread) {
     }
 }
 
+// one token (generation): its few experts with their rows split over the threads, so that every thread works; one
+// expert per thread, as in moe_task, left most of them idle (8 experts on 6 threads is two rounds, the second with one
+// expert, and a missing expert ran alone after its read). Each row is computed exactly as in moe_task.
+// Three steps: gate and up rows, then SwiGLU and the 8-bit form of its output, then down rows. Expert order[e] uses
+// slot slot0 + e of the first thread's scratch.
+#define MOE_ROWS 64 // rows per work item
+
+typedef struct {
+    moe_ctx * m;
+    int       slot0;
+    int       step;
+} moe_rows_ctx;
+
+static void moe_rows_task(void * vctx, int begin, int end, int thread) {
+    (void) thread;
+    moe_rows_ctx *          r  = vctx;
+    moe_ctx *               m  = r->m;
+    q4e_ctx *               c  = m->c;
+    const q4e_cache_layer * l  = m->info;
+    expert_scratch *        s  = &c->ex[0];
+    const int               ne = c->n_embd, nf = c->n_ff;
+    const int               ca = (nf + MOE_ROWS - 1) / MOE_ROWS, cd = (ne + MOE_ROWS - 1) / MOE_ROWS;
+    for (int i = begin; i < end; i++) {
+        const int e  = r->step == 0 ? i / (2 * ca) : r->step == 1 ? i : i / cd;
+        const int u  = m->order[e], j = r->slot0 + e;
+        float *   g  = s->gate + (size_t) j * nf, * up = s->up + (size_t) j * nf;
+        if (r->step == 0) {
+            const int part = i % (2 * ca), r0 = (part % ca) * MOE_ROWS, r1 = r0 + MOE_ROWS < nf ? r0 + MOE_ROWS : nf;
+            if (part < ca) {
+                q4e_matvec(l->type[0], m->slots[u] + l->slot_off[0], ne, r0, r1, c->mixed, &c->xq[0], g);
+            } else {
+                q4e_matvec(l->type[1], m->slots[u] + l->slot_off[1], ne, r0, r1, c->mixed, &c->xq[0], up);
+            }
+        } else if (r->step == 1) {
+            swiglu(g, up, nf);
+            q4e_xq_set(&s->xq[j], g, nf);
+        } else {
+            const int r0 = (i % cd) * MOE_ROWS, r1 = r0 + MOE_ROWS < ne ? r0 + MOE_ROWS : ne;
+            const int k  = m->pair_k[m->start[u]];
+            q4e_matvec(l->type[2], m->slots[u] + l->slot_off[2], nf, r0, r1, g, &s->xq[j], c->exy + (size_t) k * ne);
+        }
+    }
+}
+
+static void moe_rows(q4e_ctx * c, moe_ctx * m, int n, int slot0) {
+    if (n <= 0) {
+        return;
+    }
+    const int    ca = (c->n_ff + MOE_ROWS - 1) / MOE_ROWS, cd = (c->n_embd + MOE_ROWS - 1) / MOE_ROWS;
+    moe_rows_ctx r  = { m, slot0, 0 };
+    q4e_pool_run(c->pool, n * 2 * ca, 1, moe_rows_task, &r);
+    r.step = 1;
+    q4e_pool_run(c->pool, n, 1, moe_rows_task, &r);
+    r.step = 2;
+    q4e_pool_run(c->pool, n * cd, 1, moe_rows_task, &r);
+}
+
 // the GPU form of the experts of a chunk: index arrays and table (experts in the order of order), and the largest pair
 // count of the cached experts (order[0 .. n_hit)) and of the others
 static void moe_gpu_tables(q4e_ctx * c, int il, int T, const uint8_t * const * slots, const int * start, const int16_t * pair_t,
@@ -999,7 +1063,11 @@ static bool layer_ffn(q4e_ctx * c, layer_t * l, int T, int il) {
                 q4e_xq_set(&c->xq[t], c->mixed + (size_t) t * ne, ne);
             }
         }
-        q4e_pool_run(c->pool, n_hit, 1, moe_task, &m);
+        if (T == 1 && !c->params.exact) {
+            moe_rows(c, &m, n_hit, 0);
+        } else {
+            q4e_pool_run(c->pool, n_hit, 1, moe_task, &m);
+        }
     }
     const uint64_t t_sh = tnow();
     c->prof.expert_compute += t_sh - t_comp;
@@ -1052,7 +1120,11 @@ static bool layer_ffn(q4e_ctx * c, layer_t * l, int T, int il) {
             }
         }
         m.order = order + n_hit;
-        q4e_pool_run(c->pool, n_u - n_hit, 1, moe_task, &m);
+        if (T == 1 && !c->params.exact) {
+            moe_rows(c, &m, n_u - n_hit, n_hit);
+        } else {
+            q4e_pool_run(c->pool, n_u - n_hit, 1, moe_task, &m);
+        }
     }
 
     for (int t = 0; t < T; t++) {

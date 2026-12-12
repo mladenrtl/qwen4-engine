@@ -38,6 +38,10 @@ src/metal_src.c: src/metal/kernels.metal tools/gen-metal-src.py
 $(BUILD)/%: tools/%.c $(BUILD)/libq4e.a
 	$(CC) $(CFLAGS) -o $@ $< $(BUILD)/libq4e.a -lpthread -lm $(LIBS)
 
+# GPU measuring tool (task 4.4), built by name only: make build/gpu-bench
+$(BUILD)/gpu-bench: tools/gpu-bench.m $(BUILD)/libq4e.a
+	$(CC) $(CFLAGS) -fobjc-arc -x objective-c -o $@ $< -x none $(BUILD)/libq4e.a -lpthread -lm -framework Metal -framework Foundation
+
 $(BUILD):
 	mkdir -p $(BUILD)
 
