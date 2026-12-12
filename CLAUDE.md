@@ -7,6 +7,7 @@ A C library and tools that run Qwen4-35B-A3B (GGUF architecture `qwen4exp`) on a
 ## Working rules
 
 - Work one task at a time: finish it, write the result into `TASKS.md`, report, and wait for a go-ahead before the next task.
+- Every change that moves speed, memory or accuracy gets an entry in `docs/performance/entries/` (copy `TEMPLATE.md`) and a row in the timeline of `docs/performance/README.md`; `docs/performance/tests.md` lists the tests and their latest results.
 - Commit only when asked.
 - The llama.cpp checkout next to this repo (`../llama.cpp`, where the Makefile looks for it) is the read-only source of truth for the model (`src/models/qwen4exp.cpp`). Never modify it, and do not use its old `build/`; the reference build lives in `ref/llama-build`.
 - Do not rebuild a binary in `build/` while a background run is using it.
