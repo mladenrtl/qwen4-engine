@@ -35,7 +35,7 @@ Measurements without an engine change: [4.4 step 1, GPU for generation?](entries
 [4.4 step 2b, guessing missing experts](entries/2026-12-12-4.4-expert-guess.md) (previous tokens: never; next layer's router, top 8: 42% of misses, 2.6 times the reads; a prototype that read the guesses ahead saved 1.5-2.5 ms of wait at about 1 ms cost and was rejected).
 [4.4 step 3, one-token dense products](entries/2026-12-13-4.4-dense-profile.md) (24.2 ms per token at 101 GB/s overall, every shape 83-110 GB/s; at most 4.6 ms left, realistically 1.5-2).
 
-Serving with pi (server and agent end to end): [2026-12-12 pi context test](entries/2026-12-12-pi-context-test.md).
+Serving with pi (server and agent end to end): [2026-12-12 pi context test](entries/2026-12-12-pi-context-test.md); [2026-12-13 with a 40,960 context](entries/2026-12-13-pi-context-40960.md) (the cut-off answer now completes, 2,610 tokens at 32.4K; same 9.65 GiB peak; two big files in one step still overflow).
 pi-sized first request (7,241 tokens, 6 tools, `--ctx 32768`): CPU path 290 s, stage 2 168 s, 3a 138 s, 3b 88 s,
 4c chunk 1,024 **49 s**; a new conversation resumes from a snapshot in 0.1-1.5 s.
 
