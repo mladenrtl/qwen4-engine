@@ -2,6 +2,7 @@
 // usage: q4e-server MODEL.gguf [--host 127.0.0.1] [--port 8080] [--ctx N] [--limit GIB] [--think] [--api-key KEY] [--cors ORIGIN] [--coarse] [--no-gpu] [--chunk N] [--snapshots DIR] [--snapshot-gb N]
 //   GET  /health, GET /v1/models, POST /v1/chat/completions (messages, tools, stream, max_tokens, temperature, top_p, top_k,
 //   min_p, presence_penalty, seed, stop, reasoning_effort or enable_thinking, tool_choice "auto" or "none")
+// --ctx N  the context in tokens, default 40960 (reported by /v1/models as context_length and max_model_len)
 // --think  answers reason first unless the request says otherwise; --cors allows one browser origin ("*" for any)
 // the context of the last conversation is kept: a request that continues it only evaluates the new messages
 // --snapshots DIR (default ~/.cache/q4e-engine/snapshots) and --snapshot-gb N (default 4, 0 turns them off): the state
@@ -951,9 +952,15 @@ static void chat_completions(server * s, int fd, const char * body, size_t body_
         respond(s, fd, 200, "OK", b.s);
         q4e_buf_free(&b);
     }
-    fprintf(stderr, "chat: prompt %d tokens (%d from the context, %d evaluated at %.1f tok/s), answer %d tokens at %.1f tok/s, %s%s\n", n_prompt, n_cached,
-            n_evaluated, n_evaluated / (t1 - t0 > 1e-9 ? t1 - t0 : 1e-9), n_gen, n_gen / (t2 - t1 > 1e-9 ? t2 - t1 : 1e-9), failed ? "failed" : finish,
-            r.alive ? "" : ", client left");
+    // a "length" answer says which limit stopped it: the client's max_tokens or the full context
+    char limit[64] = "";
+    if (max_tokens >= 0) {
+        snprintf(limit, sizeof(limit), ", max_tokens %d", max_tokens);
+    }
+    const bool ctx_full = !failed && strcmp(finish, "length") == 0 && q4e_n_past(s->c) >= s->n_ctx;
+    fprintf(stderr, "chat: prompt %d tokens (%d from the context, %d evaluated at %.1f tok/s), answer %d tokens at %.1f tok/s%s, %s%s%s\n", n_prompt,
+            n_cached, n_evaluated, n_evaluated / (t1 - t0 > 1e-9 ? t1 - t0 : 1e-9), n_gen, n_gen / (t2 - t1 > 1e-9 ? t2 - t1 : 1e-9), limit,
+            failed ? "failed" : finish, ctx_full ? " (context full)" : "", r.alive ? "" : ", client left");
     for (int i = 0; i < n_calls; i++) {
         q4e_tool_call_free(&calls[i]);
     }
@@ -1052,7 +1059,12 @@ static void handle(server * s, int fd) {
     } else if (!key_ok) {
         respond_error(s, fd, 401, "Unauthorized", "invalid_request_error", "invalid_api_key", "missing or wrong API key");
     } else if (strcmp(method, "GET") == 0 && (strcmp(path, "/v1/models") == 0 || strcmp(path, "/models") == 0)) {
-        respond(s, fd, 200, "OK", "{\"object\":\"list\",\"data\":[{\"id\":\"" MODEL_ID "\",\"object\":\"model\",\"created\":0,\"owned_by\":\"local\"}]}");
+        // the context size under the names clients look for: context_length (OpenRouter style), max_model_len (vLLM)
+        char models[256];
+        snprintf(models, sizeof(models),
+                 "{\"object\":\"list\",\"data\":[{\"id\":\"" MODEL_ID "\",\"object\":\"model\",\"created\":0,\"owned_by\":\"local\",\"context_length\":%d,\"max_model_len\":%d}]}",
+                 s->n_ctx, s->n_ctx);
+        respond(s, fd, 200, "OK", models);
     } else if (strcmp(method, "POST") == 0 && (strcmp(path, "/v1/chat/completions") == 0 || strcmp(path, "/chat/completions") == 0)) {
         chat_completions(s, fd, body, body_len);
     } else {
@@ -1074,7 +1086,7 @@ int main(int argc, char ** argv) {
     const char *   host = "127.0.0.1";
     int            port = 8080;
     double         snap_gb = 4;
-    cp.n_ctx = 8192;
+    cp.n_ctx = 40960;
     for (int i = 2; i < argc; i++) {
         const char * a = argv[i];
         const char * v = i + 1 < argc ? argv[i + 1] : NULL;

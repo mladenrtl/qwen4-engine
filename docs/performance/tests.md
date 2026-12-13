@@ -28,12 +28,13 @@ against a 40-token CPU tail with the GPU (KL 0.00000 since the 16-token threshol
 
 ## Server: `make test-server MODEL=$F1`
 
-Starts `q4e-server` and runs `tests/test-server.py` (41 checks over HTTP): API keys, bad requests, a prompt longer
-than the context, plain and follow-up answers, usage, context kept or started again, `max_tokens` and stop text,
+Starts `q4e-server` and runs `tests/test-server.py` (43 checks over HTTP): API keys, the context size in `/v1/models` (the default 40,960),
+bad requests, a prompt longer than the context, plain and follow-up answers, usage, context kept or started again, `max_tokens` and stop text,
 streaming (role, whole text, usage, finish reason), reasoning kept separate, tool calls and results (also streamed,
 never shown as text), `tool_choice` none, control-token text from the user, a client that leaves, snapshot files
-cleaned at start, snapshot saved / resumed / same answer, health at the end. `tests/test-openai-client.py` runs the official openai package against it. Latest: all pass
-(2026-12-12).
+cleaned at start, snapshot saved / resumed / same answer, health at the end, and the `max_tokens` limit named in the
+server's log line. `tests/test-openai-client.py` runs the official openai package against it. Latest: all pass
+(2026-12-13).
 
 ## Accuracy against llama.cpp: `build/test-forward`
 

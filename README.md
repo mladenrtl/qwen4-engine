@@ -80,12 +80,13 @@ Other options include `-s SYSTEM`, `-n MAX_TOKENS`, `--greedy`, `--ctx N` and `-
 ## OpenAI-compatible server
 
 ```sh
-./build/q4e-server $M --port 18081 --ctx 32768
+./build/q4e-server $M --port 18081
 ```
 
 - Endpoints: `GET /health`, `GET /v1/models` and `POST /v1/chat/completions`, with streaming and tool calls.
 - The default port is 8080; the examples here use 18081, the port the pi setup below expects.
 - One request at a time.
+- The context holds 40,960 tokens by default (`--ctx N`); `/v1/models` reports it as `context_length` and `max_model_len`.
 - A request that continues the previous conversation reuses its context. Any other request resumes from the longest saved state with the same beginning.
 - `--snapshot-gb N` limits the disk used by saved states (default 4, `0` turns them off).
 - `--api-key KEY` requires a key.
@@ -108,7 +109,7 @@ curl -s localhost:18081/v1/chat/completions -H 'Content-Type: application/json' 
   "baseUrl": "http://localhost:18081/v1",
   "api": "openai-completions",
   "apiKey": "none",
-  "models": [{ "id": "qwen4", "contextWindow": 32768 }]
+  "models": [{ "id": "qwen4", "contextWindow": 40960 }]
 }
 ```
 
@@ -154,13 +155,14 @@ M4 MacBook Air with 16 GB, same prompt, greedy sampling, 150 generated tokens (m
 
 ### Longer context (`--ctx`)
 
-The attention cache takes room from the expert cache (24 KB per token of `--ctx`), so a larger context means more SSD reads. `q4e-chat` and `q4e-server` default to 8,192 tokens. The speeds below were measured on the CPU path; with the GPU, `--ctx 32768` reads prompts at about 81 tok/s (6.4 GiB cache):
+The attention cache takes room from the expert cache (24 KB per token of `--ctx`), so a larger context means more SSD reads. `q4e-chat` defaults to 8,192 tokens and `q4e-server` to 40,960. Peak memory stays the same, because the expert cache shrinks to fit. Rows with a date were measured on the GPU path with the 200-token generation benchmark; the others are older CPU-path numbers:
 
 | Context | Expert cache | Speed |
 |---|---|---|
 | 4096 | 7.4 GiB | 18–20 tok/s |
-| 8192 (the default) | about 7.3 GiB | not measured separately |
+| 8192 (`q4e-chat` default) | 6.68 GiB | 16.8–17.9 tok/s generation, 30.9 misses per token (2026-12-13) |
 | `--ctx 32768` | 6.7 GiB | not measured |
+| 40960 (`q4e-server` default) | 5.93 GiB | 17.0–17.6 tok/s generation, 37.2 misses per token, about 3 ms more SSD wait per token (2026-12-13) |
 | `--ctx 65536` | 6.0 GiB | not measured |
 | `--ctx 131072` | 4.5 GiB | about 15 tok/s |
 | `--ctx 131072 --limit 13` | 7.5 GiB | 23 tok/s prompt, 16 tok/s generation, but 13 GB of memory |

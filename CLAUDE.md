@@ -46,7 +46,7 @@ GPU checks: `build/test-metal <file1>` (every kernel against an exact product, t
 
 ```
 build/q4e-chat <file1> [-p "..."] [--think] [--ctx N] [--limit GB] [--tools FILE --tool-cmd CMD]
-build/q4e-server <file1> [--port 18081] [--ctx 32768] [--limit GB] [--api-key KEY]   # default port 8080
+build/q4e-server <file1> [--port 18081] [--ctx N] [--limit GB] [--api-key KEY]   # default port 8080, context 40960 (q4e-chat: 8192)
 build/q4e-gen <file1> <dump-or-text-file> <n>      # benchmark generation
 ```
 

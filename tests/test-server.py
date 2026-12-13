@@ -86,6 +86,7 @@ try:
     check("health needs no key", s == 200 and r.get("status") == "ok", r)
     s, r = call("/v1/models")
     check("models", s == 200 and r["data"][0]["id"] == "qwen4-35b-a3b", r)
+    check("models: context size (the default)", r["data"][0].get("context_length") == 40960 and r["data"][0].get("max_model_len") == 40960, r)
     s, r = call("/v1/models", key=None)
     check("no key is refused", s == 401 and r["error"]["code"] == "invalid_api_key", r)
     s, r = call("/v1/models", key="wrong")
@@ -98,7 +99,7 @@ try:
     check("empty messages", s == 400, r)
     s, r = chat([{"role": "user", "content": "hi"}], tool_choice="required", tools=TOOLS)
     check("tool_choice required is refused", s == 400, r)
-    s, r = chat([{"role": "user", "content": "word " * 20000}])
+    s, r = chat([{"role": "user", "content": "word " * 45000}])
     check("prompt longer than the context", s == 400 and r["error"]["code"] == "context_length_exceeded", r)
 
     # a plain answer, then the same conversation continued
@@ -215,6 +216,8 @@ finally:
     except subprocess.TimeoutExpired:
         server.kill()
         log = server.communicate()[1]
+    # the log line of an answer cut by the client's max_tokens names that limit
+    check("log names max_tokens on a length answer", ", max_tokens 5, length" in log, "no such chat: line")
     for f in os.listdir(SNAPS):
         os.unlink(os.path.join(SNAPS, f))
     os.rmdir(SNAPS)

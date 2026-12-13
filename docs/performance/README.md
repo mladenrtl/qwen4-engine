@@ -30,6 +30,7 @@ llama.cpp Metal and mean KL of the next-token distribution, from `build/test-for
 | 2026-12-11 | 4c: prompt chunk 512 -> 1,024 | [4c-chunk-size](entries/2026-12-11-4c-chunk-size.md) | 163.5 (2026-12-12 profile) | 17.2 (-4%) | 9.68-9.74 GiB | `--gap 100` KL 0.039 |
 | 2026-12-12 | 4d: attention on the GPU | [4d-attention](entries/2026-12-12-4d-attention.md) | 186-216 | 17.2 (profile; unchanged) | 9.68 GiB | `--gap 100` 24 of 26, KL 0.068; `--batch` 119 of 133, KL 0.129 |
 | 2026-12-12 | 4.4 step 2a: one-token experts and hyper-connections on all threads | [4.4-one-token-threads](entries/2026-12-12-4.4-one-token-threads.md) | 205-208 (unchanged) | **17.3-18.9** (was 16.9-17.1) | 9.68 GiB | identical output |
+| 2026-12-13 | 5.7: server context 8,192 -> 40,960 by default | [server-ctx-40960](entries/2026-12-13-server-ctx-40960.md) | 187-199 (unchanged) | 17.0-17.6 (about 3 ms more SSD wait than at 8,192) | 9.65 GiB | unchanged (same kernels) |
 
 Measurements without an engine change: [4.4 step 1, GPU for generation?](entries/2026-12-12-4.4-gpu-generation-check.md) (no: the CPU already reads at 124 GB/s, the GPU at 128).
 [4.4 step 2b, guessing missing experts](entries/2026-12-12-4.4-expert-guess.md) (previous tokens: never; next layer's router, top 8: 42% of misses, 2.6 times the reads; a prototype that read the guesses ahead saved 1.5-2.5 ms of wait at about 1 ms cost and was rejected).
