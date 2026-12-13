@@ -33,6 +33,7 @@ llama.cpp Metal and mean KL of the next-token distribution, from `build/test-for
 
 Measurements without an engine change: [4.4 step 1, GPU for generation?](entries/2026-12-12-4.4-gpu-generation-check.md) (no: the CPU already reads at 124 GB/s, the GPU at 128).
 [4.4 step 2b, guessing missing experts](entries/2026-12-12-4.4-expert-guess.md) (previous tokens: never; next layer's router, top 8: 42% of misses, 2.6 times the reads; a prototype that read the guesses ahead saved 1.5-2.5 ms of wait at about 1 ms cost and was rejected).
+[4.4 step 3, one-token dense products](entries/2026-12-13-4.4-dense-profile.md) (24.2 ms per token at 101 GB/s overall, every shape 83-110 GB/s; at most 4.6 ms left, realistically 1.5-2).
 
 Serving with pi (server and agent end to end): [2026-12-12 pi context test](entries/2026-12-12-pi-context-test.md).
 pi-sized first request (7,241 tokens, 6 tools, `--ctx 32768`): CPU path 290 s, stage 2 168 s, 3a 138 s, 3b 88 s,
