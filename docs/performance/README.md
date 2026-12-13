@@ -32,6 +32,7 @@ llama.cpp Metal and mean KL of the next-token distribution, from `build/test-for
 | 2026-12-12 | 4.4 step 2a: one-token experts and hyper-connections on all threads | [4.4-one-token-threads](entries/2026-12-12-4.4-one-token-threads.md) | 205-208 (unchanged) | **17.3-18.9** (was 16.9-17.1) | 9.68 GiB | identical output |
 
 Measurements without an engine change: [4.4 step 1, GPU for generation?](entries/2026-12-12-4.4-gpu-generation-check.md) (no: the CPU already reads at 124 GB/s, the GPU at 128).
+[4.4 step 2b, guessing missing experts](entries/2026-12-12-4.4-expert-guess.md) (previous tokens: never; next layer's router, top 8: 42% of misses, 2.6 times the reads; a prototype that read the guesses ahead saved 1.5-2.5 ms of wait at about 1 ms cost and was rejected).
 
 Serving with pi (server and agent end to end): [2026-12-12 pi context test](entries/2026-12-12-pi-context-test.md).
 pi-sized first request (7,241 tokens, 6 tools, `--ctx 32768`): CPU path 290 s, stage 2 168 s, 3a 138 s, 3b 88 s,
