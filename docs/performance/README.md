@@ -32,7 +32,7 @@ llama.cpp Metal and mean KL of the next-token distribution, from `build/test-for
 | 2026-12-12 | 4.4 step 2a: one-token experts and hyper-connections on all threads | [4.4-one-token-threads](entries/2026-12-12-4.4-one-token-threads.md) | 205-208 (unchanged) | **17.3-18.9** (was 16.9-17.1) | 9.68 GiB | identical output |
 | 2026-12-13 | 5.7: server context 8,192 -> 40,960 by default | [server-ctx-40960](entries/2026-12-13-server-ctx-40960.md) | 187-199 (unchanged) | 17.0-17.6 (about 3 ms more SSD wait than at 8,192) | 9.65 GiB | unchanged (same kernels) |
 
-Measurements without an engine change: [4.4 step 1, GPU for generation?](entries/2026-12-12-4.4-gpu-generation-check.md) (no: the CPU already reads at 124 GB/s, the GPU at 128).
+Measurements without an engine change: [UD-IQ4_XS against llama.cpp](entries/2026-12-13-iq4xs-accuracy.md) (no bug: `--gap 100` 23 of 26, KL 0.113, closer to llama.cpp Metal than llama.cpp CPU is, 21 of 26, 0.242). [4.4 step 1, GPU for generation?](entries/2026-12-12-4.4-gpu-generation-check.md) (no: the CPU already reads at 124 GB/s, the GPU at 128).
 [4.4 step 2b, guessing missing experts](entries/2026-12-12-4.4-expert-guess.md) (previous tokens: never; next layer's router, top 8: 42% of misses, 2.6 times the reads; a prototype that read the guesses ahead saved 1.5-2.5 ms of wait at about 1 ms cost and was rejected).
 [4.4 step 3, one-token dense products](entries/2026-12-13-4.4-dense-profile.md) (24.2 ms per token at 101 GB/s overall, every shape 83-110 GB/s; at most 4.6 ms left, realistically 1.5-2).
 

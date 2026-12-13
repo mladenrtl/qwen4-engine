@@ -38,7 +38,7 @@ server's log line. `tests/test-openai-client.py` runs the official openai packag
 
 ## Accuracy against llama.cpp: `build/test-forward`
 
-Reference dumps from `build/ref-dump` (llama.cpp Metal, UD-Q4_K_S); `ref/runs/*.bin` are not in git.
+Reference dumps from `build/ref-dump` (llama.cpp Metal, UD-Q4_K_S; `iq4xs-*` from UD-IQ4_XS, `$X` its first file, commands in [the IQ4_XS entry](entries/2026-12-13-iq4xs-accuracy.md)); `ref/runs/*.bin` are not in git.
 
 | command | what it compares | latest (4d) | earlier |
 |---|---|---|---|
@@ -46,6 +46,9 @@ Reference dumps from `build/ref-dump` (llama.cpp Metal, UD-Q4_K_S); `ref/runs/*.
 | `test-forward $F1 ref/runs/long-logits.bin --gap 100` | 26 positions 100 tokens apart, chunks long enough for the GPU | 24 of 26, KL 0.068 | 4c 0.039, 4b 0.073, 3b 0.073, stage 2 0.093, CPU 0.106 |
 | `test-forward $F1 ref/runs/long-logits.bin --batch` | 133 positions, 20-token chunks (GPU from 16 tokens) | 119 of 133, KL 0.129 | 4c 120 / 0.116, 3b 123 / 0.108, CPU 119 / 0.122 |
 | `test-forward ... --exact` | CPU, exact inputs | every tensor within 5e-4 | |
+| `test-forward $X ref/runs/iq4xs-short-metal.bin --layers` | UD-IQ4_XS: every tensor of 4 tokens | 4 of 4, KL 0.00000 (2026-12-13) | |
+| `test-forward $X ref/runs/iq4xs-long-logits.bin --gap 100` | UD-IQ4_XS, 26 positions | 23 of 26, KL 0.113 (CPU path 0.109) (2026-12-13) | llama.cpp CPU vs Metal: 21 of 26, 0.242 |
+| `test-forward $X ref/runs/iq4xs-long-logits.bin --batch` | UD-IQ4_XS, 133 positions | 119 of 133, KL 0.246 (2026-12-13) | llama.cpp CPU vs Metal: 111 of 133, 0.579 |
 
 How to read them: llama.cpp's own CPU and Metal backends differ by KL 0.39 on the long prompt (task 3.3b), and
 `--gap 100` moves between 0.04 and 0.07 from harmless changes. A difference in early layers is a bug; small
