@@ -6,16 +6,15 @@
 
 Runs **Qwen4-35B-A3B** on a MacBook in **under 10 GB of memory**, in plain C with no dependencies.
 
-The model is 32 GB on disk. Only about 3B parameters are active per token, so the engine keeps the dense weights in RAM and reads the 8 experts each token needs from the SSD, through a cache that catches about 93% of them. Long prompts run on the GPU (Metal) in chunks of 512 tokens, straight from the same memory; generation runs on the CPU.
+The model is 32 GB on disk. Only about 3B parameters are active per token, so the engine keeps the dense weights in RAM and reads the 8 experts each token needs from the SSD, through a cache that catches about 90% of them. Long prompts run on the GPU (Metal) in chunks of 1,024 tokens, straight from the same memory; generation runs on the CPU.
 
-| On an M3 Pro, 36 GB | qwen4-engine | llama.cpp |
-|---|---|---|
-| Prompt, 2,666 tokens | 77–85 tok/s (GPU), 26–27 tok/s (`--no-gpu`) | |
-| Prompt, about 5,000 tokens | 80 tok/s (5,332 tokens) | 143 tok/s (4,096 tokens) |
-| Generation | 15–18 tok/s (18–20 with `--no-gpu`) | 12.3 tok/s |
-| Memory | 9.9 GiB | 17.6–18.1 GB |
+| On an M3 Pro, 36 GB | qwen4-engine, UD-Q4_K_S | qwen4-engine, UD-IQ4_XS | llama.cpp, UD-Q4_K_S |
+|---|---|---|---|
+| Prompt, 2,666 tokens | 191–203 tok/s (GPU), 28 tok/s (`--no-gpu`) | 194–217 tok/s (GPU), 32 tok/s (`--no-gpu`) | 143 tok/s (4,096 tokens) |
+| Generation | 17–18 tok/s (18 with `--no-gpu`) | 19.5–20.6 tok/s (22 with `--no-gpu`) | 12.3 tok/s |
+| Memory | 9.7 GiB (9.9 with `--no-gpu`) | 9.7 GiB (9.9 with `--no-gpu`) | 17.6–18.1 GB |
 
-llama.cpp ran with Metal and experts on the CPU through mmap (its prompt test with `llama-bench`, batches of 512). Memory is peak resident memory for the engine and macOS's peak footprint for llama.cpp, as each tool reports it. The ranges come from several runs; generation is lowest right after a long GPU prompt, when the chip is warm, and the GPU build's expert cache is about 0.3 GiB smaller. The tables further down show single runs.
+Measured 2026-12-13 with `q4e-gen` (2,666-token prompt, then 200 generated tokens), at `--ctx 8192` and `--ctx 40960`, two runs each; the machine was busy (load average 3–7, swap in use), and one generation run at 14.8 tok/s is left out of the ranges. llama.cpp ran with Metal and experts on the CPU through mmap (its prompt test with `llama-bench`, batches of 512). Memory is peak resident memory for the engine and macOS's peak footprint for llama.cpp, as each tool reports it. UD-IQ4_XS has smaller experts, so more of them fit in the cache and generation is faster.
 
 ```mermaid
 flowchart LR
@@ -24,11 +23,11 @@ flowchart LR
   end
   subgraph RAM["RAM: under 10 GB"]
     D["Dense weights + buffers<br/>about 2.8 GiB"]
-    C["Expert cache<br/>7.1 GiB at the default budget"]
+    C["Expert cache<br/>5.9–7.0 GiB at the default budget"]
   end
   E -- "miss: read from SSD" --> C
-  C -- "8 experts per token<br/>about 93% cache hits" --> F["Generation<br/>(CPU, NEON)"]
-  C -- "long prompts, shared memory" --> G["Prompts in 512-token chunks<br/>(GPU, Metal)"]
+  C -- "8 experts per token<br/>about 90% cache hits" --> F["Generation<br/>(CPU, NEON)"]
+  C -- "long prompts, shared memory" --> G["Prompts in 1,024-token chunks<br/>(GPU, Metal)"]
   D --> F
   D --> G
 ```
@@ -57,7 +56,7 @@ hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-Q4_K_S/*" --local-dir ~/mod
 Pick any folder you like.
 
 > [!NOTE]
-> Other quantizations of the same model have not been tested.
+> [`UD-IQ4_XS`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-IQ4_XS) (19.1 GiB and 10.7 GiB) works too and is faster in generation; it was checked against llama.cpp like `UD-Q4_K_S` (task 4.1c in `TASKS.md`). Other quantizations have not been tested.
 
 **2. Build.**
 
@@ -118,22 +117,22 @@ pi --provider my-provider --model qwen4 --thinking off
 ```
 
 > [!TIP]
-> The first pi session reads pi's system prompt and tools (about 6,000–7,000 tokens), which takes about 1.5 minutes on the GPU (a 7,241-token prompt: 88 s; 4–5 minutes with `--no-gpu`). The server saves its state after that part, so later sessions with the same start begin in a few seconds, also after a restart. Within a session, each turn only reads the new messages. pi puts project files such as `AGENTS.md` or `CLAUDE.md` into its system prompt, so after editing one, the next session reads the rest of its prompt again.
+> The first pi session reads pi's system prompt and tools (about 6,000–7,000 tokens), which takes under a minute on the GPU (a 7,241-token prompt: 49 s, measured before the attention moved to the GPU; 4–5 minutes with `--no-gpu`). The server saves its state after that part, so later sessions with the same start begin in a few seconds, also after a restart. Within a session, each turn only reads the new messages. pi puts project files such as `AGENTS.md` or `CLAUDE.md` into its system prompt, so after editing one, the next session reads the rest of its prompt again.
 
 ## Tuning memory and context
 
 ### Memory budget (`--limit`)
 
-`--limit GB` sets the memory budget (default 10) for every tool. About 2.8 GiB is fixed (dense weights and buffers, 2.5 GiB with `--no-gpu`); the rest goes to the expert cache, so a smaller budget means more SSD reads:
+`--limit GB` sets the memory budget (default 10) for every tool. About 2.9 GiB is fixed (dense weights and buffers, 2.3 GiB with `--no-gpu`), plus the attention cache of the context (24 KB per token of `--ctx`, plus 200 MiB); the rest goes to the expert cache, so a smaller budget means more SSD reads:
 
 | Budget | Expert cache | Prompt | Generation | Peak memory |
 |---|---|---|---|---|
-| 10 GB (default) | 7.1 GiB | 79.2 tok/s | 14.7 tok/s | 9.9 GiB |
-| `--limit 5` | 2.1 GiB | 70.4 tok/s | 9.9 tok/s | 4.9 GiB |
-| 10 GB, `--no-gpu` | 7.4 GiB | 22.8 tok/s | 18.2 tok/s | 9.9 GiB |
-| `--limit 5 --no-gpu` | 2.4 GiB | 15.1 tok/s | 11.3 tok/s | 4.9 GiB |
+| 10 GB (default) | 6.68 GiB | 202–203 tok/s | 18.2 tok/s | 9.7 GiB |
+| `--limit 5` | 1.68 GiB | 170 tok/s | 9.7 tok/s | 4.7 GiB |
+| 10 GB, `--no-gpu` | 7.31 GiB | 28.2 tok/s | 18.1 tok/s | 9.9 GiB |
+| `--limit 5 --no-gpu` | 2.31 GiB | 15.5 tok/s | 12.0 tok/s | 4.9 GiB |
 
-A small budget hurts prompts much less on the GPU: a 512-token chunk uses nearly every expert, so each one read from the SSD serves many tokens.
+UD-Q4_K_S, `--ctx 8192`, the same benchmark as above (2026-12-13). A small budget hurts prompts much less on the GPU: a 1,024-token chunk uses nearly every expert, so each one read from the SSD serves many tokens. Generation suffers more: at `--limit 5` it reads about 120 experts per token from the SSD.
 
 > [!TIP]
 > Use `--limit 9` on a 16 GB Mac. Above it the hit rate still rises, but macOS is left too little memory and speed drops; at 10 GB the expert cache can no longer be locked in memory.
@@ -160,7 +159,7 @@ The attention cache takes room from the expert cache (24 KB per token of `--ctx`
 | Context | Expert cache | Speed |
 |---|---|---|
 | 4096 | 7.4 GiB | 18–20 tok/s |
-| 8192 (`q4e-chat` default) | 6.68 GiB | 16.8–17.9 tok/s generation, 30.9 misses per token (2026-12-13) |
+| 8192 (`q4e-chat` default) | 6.68 GiB | 16.8–18.2 tok/s generation, 30.9 misses per token (2026-12-13) |
 | `--ctx 32768` | 6.7 GiB | not measured |
 | 40960 (`q4e-server` default) | 5.93 GiB | 17.0–17.6 tok/s generation, 37.2 misses per token, about 3 ms more SSD wait per token (2026-12-13) |
 | `--ctx 65536` | 6.0 GiB | not measured |

@@ -50,7 +50,7 @@ build/q4e-server <file1> [--port 18081] [--ctx N] [--limit GB] [--api-key KEY]  
 build/q4e-gen <file1> <dump-or-text-file> <n>      # benchmark generation
 ```
 
-- `--limit GB` lowers the budget: about 2.5 GiB is fixed (about 2.8 with the GPU) and the rest is expert cache; `--limit 5` gives prompts at 46 tok/s and generation at 10.4 tok/s with the GPU, 15 and 11.9 tok/s with `--no-gpu`, at 4.9 GiB peak (tasks 5.3 and 4.2).
+- `--limit GB` lowers the budget: about 2.3 GiB is fixed (about 2.9 with the GPU) plus 24 KB per token of `--ctx` and 200 MiB, and the rest is expert cache; `--limit 5` gives prompts at 170 tok/s and generation at 9.7 tok/s with the GPU, 15.5 and 12.0 tok/s with `--no-gpu`, at 4.7-4.9 GiB peak (measured 2026-12-13).
 - Contexts up to about 40K tokens fit the 10 GB cap. `--ctx 65536` shrinks the expert cache to 6.0 GiB; `--ctx 131072` within 10 GB runs at about 15 tok/s; `--limit 13` restores normal prompt speed and 16 tok/s generation but goes over the 10 GB cap, and a context filled toward 128K has not been tested (task 5.3).
 - pi agent: start the server with `--port 18081`, then `pi --provider <name> --model <id> --thinking off`, with the provider name and model id from the user's pi config (CLAUDE.local.md has this machine's). The server ignores the model id.
 - `~/.pi/agent/models.json` holds plaintext API keys. Never print it whole; read only ids and base URLs with `jq`.
@@ -83,8 +83,12 @@ build/q4e-gen <file1> <dump-or-text-file> <n>      # benchmark generation
 - **The GPU path (Metal, `src/metal.m`, `src/metal/kernels.metal`) changes chunking.** With a GPU, prompts run in chunks of 1,024 tokens (`--chunk N`, 64 to 2,048: larger is faster for prompts and takes more of the expert cache) and matrix products with 16 or more inputs go to the GPU, the DeltaNet recurrence and the attention too, the experts too, straight from the cache slots (`q4e_metal_moe`); long chunks put the expert cache in stream mode (`q4e_cache_start(..., stream)`); with `--no-gpu`, `--exact` or `make METAL=0` everything stays on the CPU in chunks of 32. GPU results are close to the CPU path but not bit-identical: weights and inputs pass through half precision (an input row above 2^14 is scaled by a power of two first), so a chunk split that sends a piece of fewer than 16 tokens to the CPU changes the numbers slightly (up to about 0.1 nats of KL, the same noise as between implementations). Memory the GPU uses must be registered with `q4e_metal_register` and unregistered before it is freed.
 - **The MTP head (layer 40) is not implemented** and gets no cache slots; it measured break-even and was skipped.
 - **Cache size matters, the eviction rule does not.** Clock eviction is about as good as LRU here; see task 1.5 before trying another rule.
-- Prompt evaluation runs in chunks, layer by layer: 1,024 tokens with the GPU (`--chunk`), 32 without. A first request from an agent with a long system prompt (pi: about 6,000 tokens) takes about 4–5 minutes; later sessions with the same start resume from a snapshot in a few seconds.
+- Prompt evaluation runs in chunks, layer by layer: 1,024 tokens with the GPU (`--chunk`), 32 without. A first request from an agent with a long system prompt (pi: about 6,000-7,000 tokens) takes under a minute with the GPU (4–5 minutes with `--no-gpu`); later sessions with the same start resume from a snapshot in a few seconds.
 
-## Numbers to compare against (measured 2026-12-10; `TASKS.md` has the current ones)
+## Numbers to compare against (measured 2026-12-13; `TASKS.md` has the current ones)
 
-Generation 18.6-20 tok/s, prompt 22-25 tok/s, expert cache hits 92-95%, peak resident memory about 9.9 GiB. llama.cpp on the same machine: 12.3 tok/s at 17.6 GB.
+`q4e-gen ref/runs/p-long.txt 200` (2,666-token prompt, 200 generated), GPU path, default budget:
+
+- UD-Q4_K_S: prompt 191-203 tok/s, generation 17-18 tok/s (expert hits about 90% at `--ctx 8192`, 88% at 40960), peak resident 9.65-9.68 GiB; `--no-gpu`: prompt 28 tok/s, generation 18 tok/s, 9.9 GiB.
+- UD-IQ4_XS: prompt 194-217 tok/s, generation 19.5-20.6 tok/s, peak 9.65-9.68 GiB; `--no-gpu`: 32 and 22 tok/s.
+- llama.cpp on the same machine: generation 12.3 tok/s, prompt 143 tok/s at 4,096 tokens, 17.6 GB.
