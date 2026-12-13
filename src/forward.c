@@ -962,6 +962,8 @@ static bool moe_gpu_submit(q4e_ctx * c, int il, int T, int i0, int i1, int max_c
 }
 
 // input c->mixed, output c->blk
+#define KEEP_TAIL 64 // tokens at the end of a stream-mode chunk whose experts are kept resident (at most 128, the stream threshold)
+
 static bool layer_ffn(q4e_ctx * c, layer_t * l, int T, int il) {
     const uint64_t t_ffn = tnow();
     const int      ne = c->n_embd, nx = c->n_expert, nu = c->n_used;
@@ -1140,6 +1142,35 @@ static bool layer_ffn(q4e_ctx * c, layer_t * l, int T, int il) {
     }
     tap(c, "ffn_out", il, c->blk, ne);
     c->prof.expert_compute += tnow() - t_rest;
+
+    // a long chunk ran in stream mode: the experts its last KEEP_TAIL tokens chose, most chosen first, move from the
+    // stream ring into resident slots, so the next tokens (the answer, after the last chunk of a prompt) find them;
+    // tails of 16 to 1,024 tokens were measured, 32-64 is best (TASKS.md 4.6)
+    if (T >= 128) {
+        const uint64_t t_keep = tnow();
+        int            cnt[256] = { 0 };
+        int32_t        want[256];
+        int            n_want = 0;
+        for (int t = T - KEEP_TAIL; t < T; t++) {
+            for (int k = 0; k < nu; k++) {
+                if (cnt[ids[t][k]]++ == 0) {
+                    want[n_want++] = ids[t][k];
+                }
+            }
+        }
+        // most chosen first (insertion sort, at most 256)
+        for (int i = 1; i < n_want; i++) {
+            const int32_t x = want[i];
+            int           j = i - 1;
+            while (j >= 0 && cnt[want[j]] < cnt[x]) {
+                want[j + 1] = want[j];
+                j--;
+            }
+            want[j + 1] = x;
+        }
+        q4e_cache_keep(c->m->cache, il, want, n_want);
+        c->prof.expert_compute += tnow() - t_keep;
+    }
     return true;
 }
 

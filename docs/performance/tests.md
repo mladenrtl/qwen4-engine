@@ -26,6 +26,13 @@ A sequence saved and resumed gives the same logits bit for bit; a damaged file, 
 and a damaged header are refused; a read error fails the evaluation and the next evaluation is unaffected; one pass
 against a 40-token CPU tail with the GPU (KL 0.00000 since the 16-token threshold). Latest: all pass (2026-12-12).
 
+## Expert cache: `build/test-cache` (in `make test`)
+
+Needs no model: a temporary file with 4 layers of 16 experts of known bytes, read through a cache of 32 slots. Checks
+that stream mode reads correctly, that `q4e_cache_keep` moves ring experts of the last layer and nothing that is no
+longer cached, and that kept experts are hits with the right data and survive later stream requests. Latest: all pass
+(2026-12-13).
+
 ## Server: `make test-server MODEL=$F1`
 
 Starts `q4e-server` and runs `tests/test-server.py` (43 checks over HTTP): API keys, the context size in `/v1/models` (the default 40,960),

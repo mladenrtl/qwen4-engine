@@ -442,6 +442,51 @@ bool q4e_cache_prefetch(q4e_cache * c, int layer) {
     return true;
 }
 
+int q4e_cache_keep(q4e_cache * c, int layer, const int32_t * ids, int n) {
+    if (layer < 0 || layer >= c->n_layers || c->pend_layer >= 0 || n <= 0) {
+        return 0;
+    }
+    const q4e_cache_layer * l       = &c->layers[layer];
+    pool_t *                pool    = &c->pools[c->layer_pool[layer]];
+    int32_t *               map     = c->map[layer];
+    const int32_t           res_end = pool->n_slots - pool->n_stream;
+    if (pool->n_stream == 0 || l->n_expert > 1024) {
+        return 0;
+    }
+    bool wanted[1024] = { false };
+    for (int i = 0; i < n; i++) {
+        if (ids[i] >= 0 && ids[i] < l->n_expert) {
+            wanted[ids[i]] = true;
+        }
+    }
+    // the residents of this layer that the list does not want, lowest use count first
+    int32_t victims[1024];
+    int     n_v = 0;
+    for (int f = 0; f <= MAX_FREQ && n_v < 1024; f++) {
+        for (int32_t s = 0; s < res_end && n_v < 1024; s++) {
+            const slot_t * slot = &pool->slots[s];
+            if (slot->layer == layer && slot->freq == f && !wanted[slot->expert]) {
+                victims[n_v++] = s;
+            }
+        }
+    }
+    int moved = 0;
+    for (int i = 0; i < n && moved < n_v; i++) {
+        const int32_t e = ids[i];
+        if (e < 0 || e >= l->n_expert || map[e] < res_end) {
+            continue; // not cached, or already a resident
+        }
+        const int32_t r = map[e], v = victims[moved++];
+        unmap(c, &pool->slots[v], false);
+        memcpy(pool->slab + (size_t) v * pool->slot_bytes, pool->slab + (size_t) r * pool->slot_bytes, pool->slot_bytes);
+        pool->slots[v]       = pool->slots[r];
+        pool->slots[r].layer = -1;
+        map[e]               = v;
+        c->stats.kept++;
+    }
+    return moved;
+}
+
 bool q4e_cache_start(q4e_cache * c, int layer, const int32_t * ids, int n, const uint8_t ** out, bool * fresh, bool stream) {
     // a prefetch still reading is waited for here; if it failed, its experts are read again below as misses
     if (c->pend_layer >= 0 && c->pend_prefetch) {

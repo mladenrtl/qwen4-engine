@@ -57,7 +57,8 @@ GGML_LIB := ref/llama-build/bin
 $(BUILD)/test-%: tests/test-%.c $(BUILD)/libq4e.a
 	$(CC) $(CFLAGS) -I$(GGML_INC) -I../llama.cpp/include -o $@ $< $(BUILD)/libq4e.a -L$(GGML_LIB) -lllama -lggml-base -lm $(LIBS) -Wl,-rpath,$(abspath $(GGML_LIB))
 
-test: $(BUILD)/test-quant $(BUILD)/test-kernels $(BUILD)/test-tokenizer $(BUILD)/test-chat $(BUILD)/test-metal
+test: $(BUILD)/test-quant $(BUILD)/test-kernels $(BUILD)/test-tokenizer $(BUILD)/test-chat $(BUILD)/test-metal $(BUILD)/test-cache
+	$(BUILD)/test-cache
 	$(BUILD)/test-quant $(MODEL)
 	$(BUILD)/test-kernels $(firstword $(MODEL))
 	[ "$(METAL)" = 0 ] || $(BUILD)/test-metal $(firstword $(MODEL))
