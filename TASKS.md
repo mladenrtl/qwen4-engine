@@ -228,3 +228,7 @@ Decisions (2026-12-09): hard cap 10 GB for the whole process, text chat plus the
   - `/v1/models` gives the context size as `context_length` and `max_model_len`, so clients can read it
   - the `chat:` log line names the request's `max_tokens` and says `(context full)` when the context stopped the answer, so a cut-off by the client is visible in the log
   - `make test-server`: all checks pass, with a new check of the `/v1/models` size and of the log line; the too-long prompt check now uses 45,000 words
+- [x] 5.8 Where a pi session's time goes (2026-12-14, measurement only; `docs/performance/entries/2026-12-14-pi-session-profile.md`). UD-IQ4_XS server with the defaults, pi with the user's own agent folder (system prompt 7,116 tokens, 5 tools), three agent steps (read a file and explain; edit `tools/q4e-gen.c` and run `make`; show the diff), all answered correctly; load average 7.4-9.1
+  - 171 s in all: reading new tokens 118.5 s (69%), generating 46.2 s (27%), snapshots, pi and tools 6.2 s (4%). The first request read pi's system prompt again (5,849 tokens, 35 s), because the CLAUDE.md edits had invalidated the snapshot; without it, reading takes 61%
+  - reading: 5,849-6,935 tokens at 157-166 tok/s, 1,076-1,635 at 139-162, 270-649 at 74-133, and results of 28-77 tokens at 29-41 tok/s, about 1 s each (SSD reads of a short chunk's experts)
+  - generating: answers of 25-55 tokens (mostly tool calls) at 14.4-16.8 tok/s and one of 217 at 18.6; the benchmark gives 20 tok/s over 200 tokens. Short answers pay the start-of-answer misses (task 4.6)
